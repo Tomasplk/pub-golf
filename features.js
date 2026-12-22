@@ -17,7 +17,7 @@ import {
   getCurrentRuleHoleId,
   countPlayerRuleViolationsAtHole,
   escapeHtml
-} from "./data.js?v=20261222b";
+} from "./data.js?v=20261222e";
 
 let activeConfirmResolve = null;
 
@@ -410,7 +410,7 @@ export function openFixedPenaltyModal({
     bodyHtml: `
       <div class="text-xs dim" style="margin-bottom:12px;">
         Wird direkt ohne Alarm und ohne Glücksrad in der Gerichts-Historie verbucht.
-        <br />Hinweis: Volles Glas versehentlich (Deckel) oder absichtlich umgeworfen (Deckel + 3) ersetzt den Loch-Score — das setzt du über <strong>„Admin: Score korrigieren“</strong> am Loch.
+        <br />Hinweis: Volles Glas verschüttet (Deckel + 3), absichtlich umgeworfen (Deckel + 3) und Kulanz-Skip (Deckel) ersetzen den Loch-Score — das setzt du über <strong>„Admin: Score ändern“</strong> am Loch.
       </div>
       <label class="field-label" for="fixed-player">Spieler</label>
       <select id="fixed-player" class="input">
@@ -490,6 +490,144 @@ export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, 
 }
 
 /* =========================================================
+   SPIELER-POSITIONEN (FÜR BEIDE KARTEN + STATUSLEISTE)
+========================================================= */
+export function computePlayerMapPositions(room, holes = []) {
+  const playersMap = room?.players || {};
+  const activePlayers = Object.entries(playersMap)
+    .filter(([, p]) => p && !p.removed && !p.paused)
+    .map(([id, p]) => ({ id, ...p }));
+
+  const holeClusters = new Map();
+  const transitClusters = new Map();
+  const beforeStart = [];
+
+  const currentOpenHole = holes.find((h) => !h.evaluated) || holes[holes.length - 1] || null;
+  const notCheckedInCurrent = [];
+
+  for (const p of activePlayers) {
+    let latestIdx = -1;
+    let latestLocked = false;
+    for (let i = 0; i < holes.length; i += 1) {
+      const h = holes[i];
+      const hasCheckIn = Boolean(h.checkIns?.[p.id]);
+      const hasLocked = Boolean(h.scores?.[p.id]?.locked);
+      if (hasCheckIn || hasLocked) {
+        latestIdx = i;
+        latestLocked = hasLocked;
+      }
+    }
+
+    const baseInfo = {
+      id: p.id,
+      name: p.name || "Spieler",
+      initials: getPlayerInitials(p.name)
+    };
+
+    if (currentOpenHole) {
+      const checkedCurrent = Boolean(
+        currentOpenHole.checkIns?.[p.id] || currentOpenHole.scores?.[p.id]?.locked
+      );
+      if (!checkedCurrent) {
+        let statusLabel = "noch nicht gestartet";
+        if (latestIdx >= 0) {
+          const lh = holes[latestIdx];
+          if (lh.evaluated && latestIdx < holes.length - 1) {
+            statusLabel = `unterwegs → L${holes[latestIdx + 1].order}`;
+          } else {
+            statusLabel = `noch an L${lh.order}`;
+          }
+        }
+        notCheckedInCurrent.push({ ...baseInfo, statusLabel });
+      }
+    }
+
+    if (latestIdx === -1) {
+      beforeStart.push({ ...baseInfo, status: "before_start" });
+      continue;
+    }
+
+    const h = holes[latestIdx];
+    const hasNext = latestIdx < holes.length - 1;
+
+    if (h.evaluated && hasNext) {
+      const nextHole = holes[latestIdx + 1];
+      const key = `${h.id}__${nextHole.id}`;
+      if (!transitClusters.has(key)) {
+        transitClusters.set(key, { fromIdx: latestIdx, toIdx: latestIdx + 1, fromHole: h, toHole: nextHole, players: [] });
+      }
+      transitClusters.get(key).players.push({ ...baseInfo, status: "transit" });
+    } else {
+      if (!holeClusters.has(h.id)) {
+        holeClusters.set(h.id, { holeIdx: latestIdx, hole: h, players: [] });
+      }
+      holeClusters.get(h.id).players.push({
+        ...baseInfo,
+        status: latestLocked ? "locked" : h.evaluated ? "done" : "checked_in"
+      });
+    }
+  }
+
+  return {
+    holeClusters,
+    transitClusters: Array.from(transitClusters.values()),
+    beforeStart,
+    currentOpenHole,
+    notCheckedInCurrent
+  };
+}
+
+export function buildPlayerMapStatusStrip(room, holes, myPid) {
+  if (!holes || holes.length === 0) return "";
+  const pos = computePlayerMapPositions(room, holes);
+  const current = pos.currentOpenHole;
+  if (!current) return "";
+
+  const atCurrent = pos.holeClusters.get(current.id)?.players || [];
+  const inTransit = pos.transitClusters.flatMap((t) =>
+    t.players.map((p) => ({ ...p, toOrder: t.toHole.order }))
+  );
+
+  const renderName = (p, extra = "") => {
+    const isMe = p.id === myPid;
+    const mark = p.status === "locked" ? " ✓" : "";
+    return `<span class="map-status-pill ${p.status === "locked" ? "is-locked" : p.status === "transit" ? "is-transit" : p.status === "pending" ? "is-pending" : "is-checked"} ${isMe ? "is-me" : ""}">${escapeHtml(p.name)}${mark}${extra ? ` ${escapeHtml(extra)}` : ""}</span>`;
+  };
+
+  return `
+    <div class="map-status-strip">
+      <div class="map-status-group">
+        <span class="map-status-label">📍 L${escapeHtml(String(current.order))} eingecheckt (${atCurrent.length}):</span>
+        <div class="map-status-pills">
+          ${atCurrent.length ? atCurrent.map((p) => renderName(p)).join("") : `<span class="text-xs dim">noch niemand</span>`}
+        </div>
+      </div>
+      ${inTransit.length ? `
+        <div class="map-status-group">
+          <span class="map-status-label">🚶 Unterwegs (${inTransit.length}):</span>
+          <div class="map-status-pills">
+            ${inTransit.map((p) => renderName(p, `→ L${p.toOrder}`)).join("")}
+          </div>
+        </div>
+      ` : ""}
+      ${pos.notCheckedInCurrent.length ? `
+        <div class="map-status-group">
+          <span class="map-status-label">⏳ Noch offen für L${escapeHtml(String(current.order))} (${pos.notCheckedInCurrent.length}):</span>
+          <div class="map-status-pills">
+            ${pos.notCheckedInCurrent.map((p) => renderName({ ...p, status: "pending" })).join("")}
+          </div>
+        </div>
+      ` : ""}
+      <div class="map-legend">
+        <span><i class="legend-dot is-checked"></i>Eingecheckt</span>
+        <span><i class="legend-dot is-locked"></i>Score fertig</span>
+        <span><i class="legend-dot is-transit"></i>Unterwegs</span>
+      </div>
+    </div>
+  `;
+}
+
+/* =========================================================
    STILISIERTE GOLFPLATZ-ROUTE (SVG)
 ========================================================= */
 export function buildGolfFlagSvg(num, status = "upcoming", opts = {}) {
@@ -543,17 +681,62 @@ export function buildGolfFlagSvg(num, status = "upcoming", opts = {}) {
   `;
 }
 
-export function buildCourseSvg(holes, expandedHoleId, myPid) {
+function renderSvgAvatarCluster(x, y, players, myPid, { align = "center", isTransit = false } = {}) {
+  if (!players || players.length === 0) return "";
+  const maxVisible = 3;
+  const shown = players.slice(0, maxVisible);
+  const overflow = players.length - shown.length;
+  const step = 15;
+  const totalCount = shown.length + (overflow > 0 ? 1 : 0);
+  const totalW = (totalCount - 1) * step;
+  const startX = align === "center" ? x - totalW / 2 : x;
+  const tooltip = players.map((p) =>
+    `${p.name} (${p.status === "locked" ? "Score fertig" : p.status === "transit" ? "unterwegs" : "eingecheckt"})`
+  ).join(", ");
+
+  const circles = shown.map((p, idx) => {
+    const cx = startX + idx * step;
+    const isMe = p.id === myPid;
+    const fill = p.status === "locked"
+      ? "#1f9d68"
+      : isTransit
+        ? "#b88f23"
+        : "#236c9e";
+    const stroke = isMe ? "#ffffff" : "#08110c";
+    return `
+      <g>
+        <circle cx="${cx}" cy="${y}" r="9.5" fill="${fill}" stroke="${stroke}" stroke-width="${isMe ? "2.3" : "1.5"}" />
+        <text x="${cx}" y="${y + 3.2}" text-anchor="middle" fill="#f8fbf9" font-size="7.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">${escapeHtml(p.initials)}</text>
+      </g>
+    `;
+  }).join("");
+
+  const moreBadge = overflow > 0
+    ? `<g>
+         <circle cx="${startX + shown.length * step}" cy="${y}" r="9.5" fill="#182b22" stroke="#d4af37" stroke-width="1.4" />
+         <text x="${startX + shown.length * step}" y="${y + 3.2}" text-anchor="middle" fill="#f3dd92" font-size="7.5" font-weight="800" font-family="system-ui, -apple-system, sans-serif">+${overflow}</text>
+       </g>`
+    : "";
+
+  const pillBg = isTransit
+    ? `<rect x="${startX - 13}" y="${y - 13}" width="${totalW + 26}" height="26" rx="13" fill="rgba(16,28,22,0.9)" stroke="#d4af37" stroke-width="1.2" stroke-dasharray="3 2" />`
+    : "";
+
+  return `<g class="course-avatar-group"><title>${escapeHtml(tooltip)}</title>${pillBg}${circles}${moreBadge}</g>`;
+}
+
+export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
   if (!holes || holes.length === 0) {
-    return `<div class="empty-state" style="padding:18px;">Lege Löcher an, um deinen Kurs zu sehen.</div>`;
+    return `<div class="empty-state" style="padding:18px;">Lege Löcher an oder wechsle auf „Karte“, um Pins zu setzen.</div>`;
   }
 
+  const pos = computePlayerMapPositions(room, holes);
   const width = 600;
-  const padX = 54;
+  const padX = 62;
   const count = holes.length;
-  const rowHeight = count > 6 ? 110 : 120;
+  const rowHeight = count > 6 ? 124 : 132;
   const rows = Math.ceil(count / 4);
-  const height = Math.max(155, rows * rowHeight + 36);
+  const height = Math.max(175, rows * rowHeight + 46);
 
   const points = holes.map((h, i) => {
     const row = Math.floor(i / 4);
@@ -564,16 +747,23 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
     const col = row % 2 === 0 ? colRaw : (colsInRow - 1 - colRaw);
     const x = colsInRow === 1 ? width / 2 : padX + col * stepX;
     const wave = row % 2 === 0 ? (colRaw % 2 === 0 ? -10 : 12) : (colRaw % 2 === 0 ? 12 : -10);
-    const y = 66 + row * rowHeight + wave;
+    const y = 78 + row * rowHeight + wave;
     return { x, y, hole: h };
   });
 
   let pathD = `M ${points[0].x} ${points[0].y}`;
+  const midpoints = [];
   for (let i = 1; i < points.length; i += 1) {
     const prev = points[i - 1];
     const curr = points[i];
     const cx = (prev.x + curr.x) / 2;
-    pathD += ` Q ${cx} ${prev.y - 18}, ${curr.x} ${curr.y}`;
+    const cy = prev.y - 18;
+    pathD += ` Q ${cx} ${cy}, ${curr.x} ${curr.y}`;
+    // Exakter Mittelpunkt der quadratischen Bézierkurve B(0.5)
+    midpoints.push({
+      x: 0.25 * prev.x + 0.5 * cx + 0.25 * curr.x,
+      y: 0.25 * prev.y + 0.5 * cy + 0.25 * curr.y
+    });
   }
 
   const nodesSvg = points
@@ -587,11 +777,14 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
       const flag = buildGolfFlagSvg(hole.order ?? hole.number ?? "", status, {
         isCurrentPlayer: Boolean(hole.checkIns?.[myPid])
       });
+      const atHole = pos.holeClusters.get(hole.id)?.players || [];
+      const avatars = renderSvgAvatarCluster(x, y - 36, atHole, myPid, { align: "center" });
 
       return `
         <g class="course-node" data-action="select-map-hole" data-hole-id="${escapeHtml(hole.id)}">
           <g transform="translate(${x - 23} ${y - 27})">${flag}</g>
           ${hasPin ? `<circle cx="${x + 14}" cy="${y - 14}" r="4.5" fill="#48a9ff" stroke="#08110c" stroke-width="1.5" />` : ""}
+          ${avatars}
           <text x="${x}" y="${y + 34}" text-anchor="middle" fill="#dce7e1" font-size="11" font-weight="600">${escapeHtml(shortName)}</text>
           <text x="${x}" y="${y + 47}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(categoryLabel)} · P${hole.par}</text>
         </g>
@@ -599,26 +792,78 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
     })
     .join("");
 
+  const transitSvg = pos.transitClusters.map((tr) => {
+    const mp = midpoints[tr.fromIdx];
+    if (!mp) return "";
+    return renderSvgAvatarCluster(mp.x, mp.y, tr.players, myPid, { align: "center", isTransit: true });
+  }).join("");
+
   return `
     <div class="course-svg-wrap">
       <svg class="course-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="Golfplatz-Route">
         <path d="${pathD}" fill="none" stroke="rgba(52,168,116,0.22)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round" />
         <path d="${pathD}" fill="none" stroke="rgba(212,175,55,0.55)" stroke-width="2.5" stroke-dasharray="6 7" stroke-linecap="round" />
         ${nodesSvg}
+        ${transitSvg}
       </svg>
     </div>
   `;
 }
 
 /* =========================================================
-   LEAFLET / OPENSTREETMAP CONTROLLER (FLACKERFREI)
+   LEAFLET / OPENSTREETMAP CONTROLLER (FLACKERFREI, OHNE MÜNCHEN-ZWANG)
 ========================================================= */
+const LS_LAST_LOC = "pg_last_location_v1";
+const LAST_LOC_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 let leafletMap = null;
 let leafletContainer = null;
 let markersLayer = null;
+let playersLayer = null;
 let gpsMarker = null;
 let currentPinHandler = null;
 let hasAutoFitted = false;
+let attemptedAutoLocate = false;
+
+export function getLastKnownLocation() {
+  try {
+    const raw = localStorage.getItem(LS_LAST_LOC);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (Date.now() - (Number(parsed?.ts) || 0) > LAST_LOC_MAX_AGE_MS) return null;
+    if (typeof parsed?.lat === "number" && typeof parsed?.lng === "number") return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastKnownLocation(lat, lng) {
+  try {
+    localStorage.setItem(LS_LAST_LOC, JSON.stringify({ lat, lng, ts: Date.now() }));
+  } catch {}
+}
+
+export function hasAttemptedAutoLocate() {
+  return attemptedAutoLocate;
+}
+
+export function markAutoLocateAttempted() {
+  attemptedAutoLocate = true;
+}
+
+export function resetLeafletSession() {
+  if (leafletMap) {
+    leafletMap.remove();
+    leafletMap = null;
+  }
+  leafletContainer = null;
+  markersLayer = null;
+  playersLayer = null;
+  gpsMarker = null;
+  currentPinHandler = null;
+  hasAutoFitted = false;
+  attemptedAutoLocate = false;
+}
 
 function createGolfMapIcon(L, holeNumber, status, isCurrentPlayer = false) {
   return L.divIcon({
@@ -630,11 +875,30 @@ function createGolfMapIcon(L, holeNumber, status, isCurrentPlayer = false) {
   });
 }
 
+function createPlayerClusterIcon(L, players, myPid, isTransit = false) {
+  const shown = players.slice(0, 3);
+  const overflow = players.length - shown.length;
+  const dots = shown.map((p) => {
+    const cls = p.status === "locked" ? "is-locked" : isTransit ? "is-transit" : p.status === "before_start" ? "is-pending" : "is-checked";
+    const meCls = p.id === myPid ? "is-me" : "";
+    return `<span class="pg-avatar-dot ${cls} ${meCls}">${escapeHtml(p.initials)}</span>`;
+  }).join("");
+  const more = overflow > 0 ? `<span class="pg-avatar-dot is-more">+${overflow}</span>` : "";
+  const count = shown.length + (overflow > 0 ? 1 : 0);
+  const width = Math.max(26, count * 18 + 14);
+  return L.divIcon({
+    className: "pg-player-cluster-wrap",
+    html: `<div class="pg-player-cluster ${isTransit ? "is-transit" : ""}">${dots}${more}</div>`,
+    iconSize: [width, 26],
+    iconAnchor: [width / 2, 13]
+  });
+}
+
 export function isLeafletAvailable() {
   return typeof window !== "undefined" && typeof window.L !== "undefined";
 }
 
-export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, onHoleClick, onMapClick }) {
+export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = null, onHoleClick, onMapClick }) {
   if (!isLeafletAvailable() || !slotEl) return false;
   const L = window.L;
   currentPinHandler = onMapClick;
@@ -651,10 +915,17 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, onHoleC
 
   if (!leafletMap) {
     const firstPin = holes.find((h) => typeof h.lat === "number" && typeof h.lng === "number");
-    const center = firstPin ? [firstPin.lat, firstPin.lng] : [48.1351, 11.5820];
+    const lastLoc = getLastKnownLocation();
+    const center = firstPin
+      ? [firstPin.lat, firstPin.lng]
+      : lastLoc
+        ? [lastLoc.lat, lastLoc.lng]
+        : [48.5, 11.0];
+    const zoom = firstPin ? 15 : lastLoc ? 15 : 5;
+
     leafletMap = L.map(leafletContainer, {
       center,
-      zoom: firstPin ? 15 : 13,
+      zoom,
       zoomControl: true
     });
 
@@ -664,6 +935,8 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, onHoleC
     }).addTo(leafletMap);
 
     markersLayer = L.layerGroup().addTo(leafletMap);
+    playersLayer = L.layerGroup().addTo(leafletMap);
+
     leafletMap.on("click", (ev) => {
       if (typeof currentPinHandler === "function") {
         currentPinHandler(ev.latlng.lat, ev.latlng.lng);
@@ -672,8 +945,9 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, onHoleC
     hasAutoFitted = Boolean(firstPin);
   }
 
-  // Layer neu aufbauen (ohne Karte neu zu erstellen)
+  // Marker-Layer aktualisieren (ohne Karte neu aufzubauen)
   markersLayer.clearLayers();
+  playersLayer.clearLayers();
   const coords = [];
 
   holes.forEach((h) => {
@@ -703,16 +977,78 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, onHoleC
     }).addTo(markersLayer);
   }
 
+  // Spieler-Positionen auf OSM-Karte zeichnen
+  if (room && holes.length > 0) {
+    const pos = computePlayerMapPositions(room, holes);
+
+    pos.holeClusters.forEach(({ hole, players }) => {
+      if (typeof hole.lat !== "number" || typeof hole.lng !== "number" || !players.length) return;
+      const icon = createPlayerClusterIcon(L, players, myPid, false);
+      const marker = L.marker([hole.lat, hole.lng], {
+        icon,
+        zIndexOffset: 500
+      });
+      const listHtml = players.map((p) =>
+        `<div><strong>${escapeHtml(p.name)}</strong> · ${p.status === "locked" ? "Score ✓" : p.status === "done" ? "fertig" : "eingecheckt"}</div>`
+      ).join("");
+      marker.bindPopup(`<div style="font-size:12px;"><strong>Loch ${escapeHtml(String(hole.order))}: ${escapeHtml(hole.name)}</strong>${listHtml}</div>`);
+      marker.bindTooltip(players.map((p) => p.name).join(", "), { direction: "bottom", offset: [0, 14] });
+      marker.addTo(playersLayer);
+    });
+
+    pos.transitClusters.forEach(({ fromHole, toHole, players }) => {
+      if (!players.length) return;
+      const fromPinned = typeof fromHole.lat === "number" && typeof fromHole.lng === "number";
+      const toPinned = typeof toHole.lat === "number" && typeof toHole.lng === "number";
+      if (!fromPinned && !toPinned) return;
+      const lat = fromPinned && toPinned
+        ? (fromHole.lat + toHole.lat) / 2
+        : fromPinned
+          ? fromHole.lat + 0.00035
+          : toHole.lat - 0.00035;
+      const lng = fromPinned && toPinned
+        ? (fromHole.lng + toHole.lng) / 2
+        : fromPinned
+          ? fromHole.lng + 0.00045
+          : toHole.lng - 0.00045;
+      const icon = createPlayerClusterIcon(L, players, myPid, true);
+      const marker = L.marker([lat, lng], { icon, zIndexOffset: 550 });
+      const listHtml = players.map((p) => `<div><strong>${escapeHtml(p.name)}</strong></div>`).join("");
+      marker.bindPopup(`<div style="font-size:12px;"><strong>🚶 Unterwegs → Loch ${escapeHtml(String(toHole.order))}</strong>${listHtml}</div>`);
+      marker.bindTooltip(`Unterwegs → L${toHole.order}: ${players.map((p) => p.name).join(", ")}`, { direction: "top", offset: [0, -14] });
+      marker.addTo(playersLayer);
+    });
+  }
+
+  // Wenn ein gespeicherter GPS-Punkt existiert, blauen Punkt anzeigen
+  const savedLoc = getLastKnownLocation();
+  if (savedLoc && !gpsMarker) {
+    gpsMarker = L.marker([savedLoc.lat, savedLoc.lng], {
+      icon: L.divIcon({
+        className: "",
+        html: `<div class="pg-gps-dot"></div>`,
+        iconSize: [14, 14],
+        iconAnchor: [7, 7]
+      })
+    }).addTo(leafletMap);
+  }
+
   if (!hasAutoFitted && coords.length > 0) {
     hasAutoFitted = true;
     if (coords.length === 1) leafletMap.setView(coords[0], 16);
-    else leafletMap.fitBounds(coords, { padding: [36, 36] });
+    else leafletMap.fitBounds(coords, { padding: [40, 40] });
   }
 
   setTimeout(() => {
     if (leafletMap) leafletMap.invalidateSize();
   }, 60);
 
+  return true;
+}
+
+export function focusMapCoords(lat, lng, zoom = 16) {
+  if (!leafletMap || !isLeafletAvailable()) return false;
+  leafletMap.setView([lat, lng], zoom);
   return true;
 }
 
@@ -725,38 +1061,86 @@ export function fitLeafletToHoles(holes) {
   const coords = holes
     .filter((h) => typeof h.lat === "number" && typeof h.lng === "number")
     .map((h) => [h.lat, h.lng]);
-  if (coords.length === 0) return false;
+  if (coords.length === 0) {
+    const loc = getLastKnownLocation();
+    if (loc) {
+      leafletMap.setView([loc.lat, loc.lng], 15);
+      return true;
+    }
+    return false;
+  }
   if (coords.length === 1) leafletMap.setView(coords[0], 16);
-  else leafletMap.fitBounds(coords, { padding: [36, 36] });
+  else leafletMap.fitBounds(coords, { padding: [40, 40] });
   return true;
 }
 
 export function locateUserOnMap(onResult, onError) {
-  if (!navigator.geolocation) {
-    onError?.("Standort wird auf diesem Gerät nicht unterstützt.");
+  const isLocalhost = ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
+  if (!window.isSecureContext && !isLocalhost) {
+    onError?.("Standort braucht HTTPS (oder localhost). Nutze sonst die Ortssuche.");
     return;
   }
+  if (!navigator.geolocation) {
+    onError?.("Standort wird auf diesem Gerät nicht unterstützt. Nutze die Ortssuche.");
+    return;
+  }
+
+  const handleSuccess = (pos) => {
+    const { latitude, longitude } = pos.coords;
+    saveLastKnownLocation(latitude, longitude);
+    if (leafletMap && isLeafletAvailable()) {
+      const L = window.L;
+      if (gpsMarker) gpsMarker.remove();
+      gpsMarker = L.marker([latitude, longitude], {
+        icon: L.divIcon({
+          className: "",
+          html: `<div class="pg-gps-dot"></div>`,
+          iconSize: [14, 14],
+          iconAnchor: [7, 7]
+        })
+      }).addTo(leafletMap);
+      leafletMap.setView([latitude, longitude], 16);
+    }
+    onResult?.(latitude, longitude);
+  };
+
+  const formatGeoError = (err) => {
+    if (err?.code === 1) return "Standortfreigabe blockiert. Bitte in den Browser-Einstellungen erlauben oder Ort suchen.";
+    if (err?.code === 2) return "Position aktuell nicht verfügbar. Nutze sonst die Ortssuche.";
+    if (err?.code === 3) return "GPS-Zeitüberschreitung. Nochmal testen oder Ort suchen.";
+    return "Standort konnte nicht bestimmt werden.";
+  };
+
   navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      const { latitude, longitude } = pos.coords;
-      if (leafletMap && isLeafletAvailable()) {
-        const L = window.L;
-        if (gpsMarker) gpsMarker.remove();
-        gpsMarker = L.marker([latitude, longitude], {
-          icon: L.divIcon({
-            className: "",
-            html: `<div class="pg-gps-dot"></div>`,
-            iconSize: [14, 14],
-            iconAnchor: [7, 7]
-          })
-        }).addTo(leafletMap);
-        leafletMap.setView([latitude, longitude], 16);
+    handleSuccess,
+    (err) => {
+      if (err?.code === 2 || err?.code === 3) {
+        // Fallback ohne High-Accuracy (schneller in Innenräumen / am Desktop)
+        navigator.geolocation.getCurrentPosition(
+          handleSuccess,
+          (err2) => onError?.(formatGeoError(err2)),
+          { enableHighAccuracy: false, timeout: 9000, maximumAge: 120000 }
+        );
+        return;
       }
-      onResult?.(latitude, longitude);
+      onError?.(formatGeoError(err));
     },
-    () => onError?.("Standortfreigabe abgelehnt oder nicht verfügbar."),
-    { enableHighAccuracy: true, timeout: 9000 }
+    { enableHighAccuracy: true, timeout: 7000, maximumAge: 15000 }
   );
+}
+
+export async function searchMapPlaces(query) {
+  const clean = String(query || "").trim();
+  if (clean.length < 2) return [];
+  const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=de&q=${encodeURIComponent(clean)}`;
+  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error("Ortssuche fehlgeschlagen");
+  const data = await res.json();
+  return (Array.isArray(data) ? data : []).map((item) => ({
+    label: String(item.display_name || clean).split(",").slice(0, 3).join(","),
+    lat: Number(item.lat),
+    lng: Number(item.lon)
+  })).filter((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng));
 }
 
 /* =========================================================
@@ -797,13 +1181,22 @@ export function getFifoCategoryLabel(cat) {
 }
 
 /* =========================================================
-   12-FELDER-GLÜCKSRAD (SVG + EXAKTE ZIELWINKEL-MATHEMATIK)
+   12-FELDER-GLÜCKSRAD (CLEANES SVG + LIVE-ZITTER-MATHEMATIK)
    Slice i liegt bei [i*30° - 90°, (i+1)*30° - 90°] (ab 12 Uhr im Uhrzeigersinn)
 ========================================================= */
+export const WHEEL_SPIN_DURATION_MS = 6200;
+export const WHEEL_HOLD_MS = 650;
+
+export function wheelEaseSuspense(t) {
+  const x = Math.max(0, Math.min(1, t));
+  return 1 - Math.pow(1 - x, 2.8);
+}
+
 export function buildWheelSvg() {
-  const size = 280;
+  const size = 300;
   const cx = size / 2;
   const cy = size / 2;
+  const outerR = 144;
   const r = 136;
   const n = WHEEL_SLICES.length;
   const step = 360 / n;
@@ -819,33 +1212,64 @@ export function buildWheelSvg() {
     const x2 = cx + r * Math.cos(endRad);
     const y2 = cy + r * Math.sin(endRad);
 
-    const midClockDeg = i * step + step / 2; // 0° = 12 Uhr, im Uhrzeigersinn
+    const midClockDeg = i * step + step / 2;
     const d = `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`;
 
     return `
       <g>
-        <path d="${d}" fill="${s.color}" stroke="rgba(10,16,14,0.85)" stroke-width="2" />
+        <path d="${d}" fill="${s.color}" stroke="rgba(9,16,13,0.9)" stroke-width="1.8" />
         <g transform="rotate(${midClockDeg}, ${cx}, ${cy})">
           <text x="${cx}" y="${cy - 98}" text-anchor="middle" font-size="18">${s.emoji}</text>
-          <text x="${cx}" y="${cy - 76}" text-anchor="middle" fill="#f7faf8" font-size="10.5" font-weight="800" letter-spacing="0.02em">${escapeHtml(s.short)}</text>
+          <text x="${cx}" y="${cy - 75}" text-anchor="middle" fill="#f7faf8" font-size="10.5" font-weight="800" letter-spacing="0.03em">${escapeHtml(s.short)}</text>
         </g>
       </g>
     `;
   }).join("");
 
-  return `<svg viewBox="0 0 ${size} ${size}" role="img" aria-label="12-Felder-Glücksrad">${slicesHtml}</svg>`;
+  const pegsHtml = WHEEL_SLICES.map((_, i) => {
+    const rad = ((i * step - 90) * Math.PI) / 180;
+    const px = cx + (r + 1.5) * Math.cos(rad);
+    const py = cy + (r + 1.5) * Math.sin(rad);
+    return `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.4" fill="#f3dd92" stroke="#161205" stroke-width="1.1" />`;
+  }).join("");
+
+  return `
+    <svg viewBox="0 0 ${size} ${size}" role="img" aria-label="12-Felder-Glücksrad">
+      <defs>
+        <radialGradient id="pgWheelSheen" cx="50%" cy="42%" r="58%">
+          <stop offset="0%" stop-color="rgba(255,255,255,0.16)" />
+          <stop offset="72%" stop-color="rgba(255,255,255,0)" />
+          <stop offset="100%" stop-color="rgba(0,0,0,0.34)" />
+        </radialGradient>
+      </defs>
+      <circle cx="${cx}" cy="${cy}" r="${outerR}" fill="#14221c" stroke="#d8b44e" stroke-width="3.5" />
+      ${slicesHtml}
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="url(#pgWheelSheen)" pointer-events="none" />
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(243,221,146,0.45)" stroke-width="1.5" />
+      ${pegsHtml}
+    </svg>
+  `;
 }
 
 export function computeWheelSpinTarget() {
   const targetSliceIdx = cryptoRandInt(0, WHEEL_SLICES.length - 1);
   const step = 360 / WHEEL_SLICES.length; // 30°
-  const jitter = cryptoRandInt(-9, 9);     // sicher innerhalb des Keils bleiben
+  // Fair (exakt 1/12 pro Feld), ~45% landen spannend knapp vor der Feldkante
+  const isCliffhanger = cryptoRandInt(0, 99) < 45;
+  let jitter;
+  if (isCliffhanger) {
+    const side = cryptoRandInt(0, 1) === 0 ? -1 : 1;
+    jitter = side * (cryptoRandInt(105, 132) / 10); // ±10.5°..±13.2° (≥1.8° Abstand)
+  } else {
+    jitter = cryptoRandInt(-80, 80) / 10; // ±8.0°
+  }
   const centerClock = targetSliceIdx * step + step / 2;
   const landingOffset = (360 - centerClock + jitter + 360) % 360;
   const fullTurns = 360 * cryptoRandInt(5, 7);
   return {
     targetSliceIdx,
     slice: WHEEL_SLICES[targetSliceIdx],
-    targetRotation: fullTurns + landingOffset
+    targetRotation: fullTurns + landingOffset,
+    isCliffhanger
   };
 }

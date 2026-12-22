@@ -43,27 +43,37 @@ import {
   countPlayerRuleViolationsAtHole,
   computeStandings,
   computePlayerScoreBreakdown
-} from "./data.js?v=20261222b";
+} from "./data.js?v=20261222e";
 
 import {
   renderStepBar,
+  buildPlayerMapStatusStrip,
   buildCourseSvg,
   isLeafletAvailable,
   ensureLeafletMap,
+  focusMapCoords,
   setLeafletPinningClass,
   fitLeafletToHoles,
   locateUserOnMap,
+  searchMapPlaces,
+  getLastKnownLocation,
+  hasAttemptedAutoLocate,
+  markAutoLocateAttempted,
+  resetLeafletSession,
   pickNextFifoRule,
   canAddManualFifoRule,
   pickRandomTabuWords,
   getFifoCategoryLabel,
   buildWheelSvg,
   computeWheelSpinTarget,
+  wheelEaseSuspense,
+  WHEEL_SPIN_DURATION_MS,
+  WHEEL_HOLD_MS,
   confirmAction,
   openPlayerPickerModal,
   openReportViolationModal,
   openFixedPenaltyModal
-} from "./features.js?v=20261222b";
+} from "./features.js?v=20261222e";
 
 /* =========================================================
    LOCAL STORAGE KEYS
@@ -73,7 +83,11 @@ const LS_HOST_ROOMS = "pg_host_rooms_v1";
 const LS_DRAFTS = "pg_drafts_v1";
 const LS_TAB = "pg_last_tab_v1";
 const LS_MAP_MODE = "pg_map_mode_v1";
+const LS_DEVICE_TOKEN = "pg_device_token_v1";
+const LS_PENDING_REJOIN = "pg_pending_rejoin_v1";
 let liveFeedFilter = "game";
+let rejoinWatchUnsub = null;
+let ephemeralDeviceToken = null;
 
 /* =========================================================
    APP STATE
@@ -82,18 +96,28 @@ let fb = null;
 let roomUnsub = null;
 let connectedUnsub = null;
 let wheelFinalizeTimer = null;
+let activeSpinTimerId = null;
+let activeSpinRafId = null;
 
 const state = {
   roomCode: null,
   playerId: null,
   actingPlayerId: null,
-  isHost: false,
+  isPinHost: false, // Haupt-Host durch Erstellung oder PIN-Login
+  isHost: false,    // Abgeleitet aus PIN-Host oder isAdmin des angemeldeten Spielers
+  joinMode: "new",
+  rejoinCandidates: [],
+  selectedRejoinPid: null,
+  rejoinCodeChecked: null,
   room: null,
   tab: "route",
   mapMode: "course", // "course" | "street"
   pinMode: null,     // null | { mode: "new" } | { mode: "move", holeId }
   online: null,
   expandedHoleId: null,
+  isLocatingMap: false,
+  mapSearchQuery: "",
+  mapSearchResults: [],
   lastEvaluatedSeen: new Set(),
   initialSnapshotDone: false,
   // Gericht & Glücksrad (lokale Anzeige-Synchronisierung)
@@ -104,7 +128,8 @@ const state = {
   renderedCourtKey: null,
   activeSpinAnimId: null,
   wheelRotationDeg: 0,
-  showAllFifoPool: false
+  showAllFifoPool: false,
+  showAllCourtHistory: false
 };
 
 /* =========================================================
@@ -134,6 +159,53 @@ function saveSession(roomCode, playerId) {
 
 function clearSession() {
   try { localStorage.removeItem(LS_SESSION); } catch {}
+}
+
+function getDeviceToken() {
+  try {
+    const stored = localStorage.getItem(LS_DEVICE_TOKEN);
+    if (stored) return stored;
+  } catch {}
+
+  if (!ephemeralDeviceToken) {
+    ephemeralDeviceToken = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : generateId("dev");
+  }
+  try {
+    localStorage.setItem(LS_DEVICE_TOKEN, ephemeralDeviceToken);
+  } catch {}
+  return ephemeralDeviceToken;
+}
+
+function savePendingRejoin(payload) {
+  try {
+    if (payload) localStorage.setItem(LS_PENDING_REJOIN, JSON.stringify(payload));
+    else localStorage.removeItem(LS_PENDING_REJOIN);
+  } catch {}
+}
+
+function loadPendingRejoin() {
+  try {
+    const raw = localStorage.getItem(LS_PENDING_REJOIN);
+    if (!raw) return null;
+    const pending = JSON.parse(raw);
+    return pending &&
+      typeof pending.code === "string" &&
+      typeof pending.reqId === "string" &&
+      typeof pending.targetPid === "string"
+      ? pending
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function stopRejoinWatcher() {
+  if (typeof rejoinWatchUnsub === "function") {
+    rejoinWatchUnsub();
+    rejoinWatchUnsub = null;
+  }
 }
 
 function getHostRooms() {
@@ -231,9 +303,12 @@ function triggerFeedback(type = "gold") {
 function showToast(msg, kind = "") {
   const root = $("#toast-root");
   if (!root) return;
+  const text = String(msg || "");
+  if (Array.from(root.children).some((child) => child.textContent === text)) return;
+  while (root.children.length >= 3) root.firstElementChild?.remove();
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
-  el.textContent = msg;
+  el.textContent = text;
   root.appendChild(el);
   setTimeout(() => el.remove(), 2900);
 }
@@ -344,7 +419,7 @@ function roomRef(subPath = "") {
   return fb.ref(fb.db, `rooms/${state.roomCode}${clean}`);
 }
 
-async function addFeed(type, text, explicitByHost = false) {
+async function addFeed(type, text, explicitByHost = false, meta = {}) {
   if (!state.roomCode || !fb) return;
   const byHost = explicitByHost || isSwitched();
   let finalText = text;
@@ -356,8 +431,70 @@ async function addFeed(type, text, explicitByHost = false) {
     ts: Date.now(),
     type,
     text: finalText,
-    byHost: Boolean(byHost)
+    byHost: Boolean(byHost),
+    playerId: meta.playerId ?? effectivePlayerId() ?? null
   });
+}
+
+function syncHostStatus({ announce = true } = {}) {
+  const realPlayer = state.playerId ? state.room?.players?.[state.playerId] : null;
+  const hasDelegatedAdmin = Boolean(realPlayer && !realPlayer.removed && realPlayer.isAdmin);
+  const nextIsHost = Boolean(state.isPinHost || hasDelegatedAdmin);
+  const prevIsHost = Boolean(state.isHost);
+
+  state.isHost = nextIsHost;
+
+  if (prevIsHost !== nextIsHost) {
+    if (state.room?.court?.activeCase?.status !== "spinning") {
+      state.renderedCourtKey = null;
+    }
+
+    if (announce && state.roomCode) {
+      if (nextIsHost) {
+        showToast("Du hast jetzt Admin-Rechte 👑", "success");
+      } else {
+        state.pinMode = null;
+        state.actingPlayerId = null;
+        showToast("Deine Admin-Rechte wurden entzogen.");
+      }
+    }
+  }
+}
+
+async function setPlayerAdmin(targetPid, grant) {
+  if (!state.isPinHost) {
+    showToast("Nur der Haupt-Host (PIN) darf Admin-Rechte vergeben.", "error");
+    return;
+  }
+  const target = state.room?.players?.[targetPid];
+  if (!target || target.removed) return;
+
+  const ok = await confirmAction({
+    title: grant
+      ? `${target.name} zum Admin machen?`
+      : `Admin-Rechte von ${target.name} entziehen?`,
+    message: grant
+      ? `${target.name} kann ab sofort ohne PIN alle Admin-Funktionen nutzen (Scores ändern, Fix-Strafen, Direkt-Urteile, Route & Bereinigen). Nur du mit der PIN kannst die Rechte wieder entziehen.`
+      : `${target.name} verliert sofort die delegierten Admin-Rechte (die Raum-PIN funktioniert davon unabhängig weiter).`,
+    confirmText: grant ? "Ja, Admin geben" : "Ja, entziehen",
+    cancelText: "Abbrechen",
+    danger: !grant
+  });
+  if (!ok) return;
+
+  await fb.update(roomRef(`players/${targetPid}`), { isAdmin: Boolean(grant) });
+  await addFeed(
+    "admin",
+    grant
+      ? `Host hat ${target.name} Admin-Rechte gegeben.`
+      : `Host hat ${target.name} die Admin-Rechte entzogen.`,
+    true,
+    { playerId: targetPid }
+  );
+  showToast(
+    grant ? `${target.name} ist jetzt Admin` : `Admin-Rechte für ${target.name} entzogen`,
+    "success"
+  );
 }
 
 /* =========================================================
@@ -427,8 +564,19 @@ function subscribeRoom(roomCode) {
         }
       }
 
+      const hadRoom = Boolean(state.room);
       state.room = data;
-      state.isHost = isLocalHostFor(roomCode) || (Boolean(state.playerId) && data.meta.hostPlayerId === state.playerId);
+      const realPlayer = state.playerId ? state.room?.players?.[state.playerId] : null;
+      if (
+        !state.isPinHost &&
+        realPlayer?.activeDeviceToken &&
+        realPlayer.activeDeviceToken !== getDeviceToken()
+      ) {
+        logoutLocal();
+        showToast("Du wurdest auf einem anderen Gerät angemeldet.");
+        return;
+      }
+      syncHostStatus({ announce: hadRoom });
 
       if (!state.playerId || !data.players?.[state.playerId]) {
         if (state.isHost && data.meta.hostPlayerId && data.players?.[data.meta.hostPlayerId]) {
@@ -472,6 +620,8 @@ function showAppScreen() {
 }
 
 function logoutLocal() {
+  stopRejoinWatcher();
+  resetLeafletSession();
   if (roomUnsub) {
     roomUnsub();
     roomUnsub = null;
@@ -480,14 +630,27 @@ function logoutLocal() {
     clearTimeout(wheelFinalizeTimer);
     wheelFinalizeTimer = null;
   }
+  activeSpinTimerId = null;
+  if (activeSpinRafId) {
+    cancelAnimationFrame(activeSpinRafId);
+    activeSpinRafId = null;
+  }
   clearSession();
   state.roomCode = null;
   state.playerId = null;
   state.actingPlayerId = null;
+  state.isPinHost = false;
   state.isHost = false;
   state.room = null;
   state.expandedHoleId = null;
   state.pinMode = null;
+  state.isLocatingMap = false;
+  state.mapSearchQuery = "";
+  state.mapSearchResults = [];
+  state.rejoinCandidates = [];
+  state.selectedRejoinPid = null;
+  state.rejoinCodeChecked = null;
+  state.showAllCourtHistory = false;
   state.courtOpenManual = false;
   state.dismissedCaseId = null;
   state.renderedCourtKey = null;
@@ -560,7 +723,8 @@ async function handleCreateRoom(e) {
     markRoomAsHost(roomCode, hostPlayerId);
     state.playerId = hostPlayerId;
     state.actingPlayerId = null;
-    state.isHost = true;
+    state.isPinHost = true;
+    syncHostStatus({ announce: false });
     subscribeRoom(roomCode);
     triggerFeedback("green");
     showToast(`Raum ${roomCode} erstellt`, "success");
@@ -572,6 +736,7 @@ async function handleCreateRoom(e) {
 
 async function handleJoinRoom(e) {
   e.preventDefault();
+  if (state.joinMode === "existing") return;
   setAuthError("");
   const roomCode = normalizeRoomCode($("#join-code").value);
   const name = $("#join-name").value.trim();
@@ -594,7 +759,10 @@ async function handleJoinRoom(e) {
     }
 
     const playerId = generateId("p");
-    await fb.set(fb.ref(fb.db, `rooms/${roomCode}/players/${playerId}`), createPlayerRecord(name, isNonAlcoholic));
+    await fb.set(fb.ref(fb.db, `rooms/${roomCode}/players/${playerId}`), {
+      ...createPlayerRecord(name, isNonAlcoholic),
+      activeDeviceToken: getDeviceToken()
+    });
     await fb.push(fb.ref(fb.db, `rooms/${roomCode}/liveFeed`), {
       ts: Date.now(),
       type: "join",
@@ -605,7 +773,8 @@ async function handleJoinRoom(e) {
     saveSession(roomCode, playerId);
     state.playerId = playerId;
     state.actingPlayerId = null;
-    state.isHost = isLocalHostFor(roomCode);
+    state.isPinHost = isLocalHostFor(roomCode);
+    syncHostStatus({ announce: false });
     subscribeRoom(roomCode);
     triggerFeedback("green");
     showToast("Erfolgreich beigetreten", "success");
@@ -635,7 +804,8 @@ async function handleHostPinLogin(e) {
     saveSession(roomCode, hostId);
     state.playerId = hostId;
     state.actingPlayerId = null;
-    state.isHost = true;
+    state.isPinHost = true;
+    syncHostStatus({ announce: false });
     subscribeRoom(roomCode);
     triggerFeedback("gold");
     showToast("Host-Rechte übernommen", "success");
@@ -643,6 +813,317 @@ async function handleHostPinLogin(e) {
     console.error(err);
     setAuthError("Anmeldung fehlgeschlagen.");
   }
+}
+
+async function loadRejoinCandidates(rawCode) {
+  const code = normalizeRoomCode(rawCode);
+  if (code.length < 3) {
+    showToast("Bitte zuerst einen gültigen Raumcode eingeben.", "error");
+    return;
+  }
+
+  try {
+    const roomSnap = await fb.get(fb.ref(fb.db, `rooms/${code}`));
+    const room = roomSnap.val();
+    const playersMap = room?.meta ? room.players : null;
+    if (!playersMap) {
+      state.rejoinCandidates = [];
+      state.rejoinCodeChecked = null;
+      state.selectedRejoinPid = null;
+      renderRejoinJoinUI();
+      showToast("Raum nicht gefunden oder noch keine Spieler.", "error");
+      return;
+    }
+
+    state.rejoinCandidates = Object.entries(playersMap)
+      .filter(([, player]) => player && !player.removed)
+      .map(([id, player]) => ({
+        id,
+        name: player.name || "Spieler",
+        isAdmin: Boolean(player.isAdmin),
+        paused: Boolean(player.paused)
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, "de"));
+    state.rejoinCodeChecked = code;
+    state.selectedRejoinPid = null;
+    renderRejoinJoinUI();
+  } catch (error) {
+    console.error("Spielerliste für Gerätewechsel konnte nicht geladen werden:", error);
+    state.rejoinCandidates = [];
+    state.rejoinCodeChecked = null;
+    state.selectedRejoinPid = null;
+    renderRejoinJoinUI();
+    showToast("Spielerliste konnte nicht geladen werden.", "error");
+  }
+}
+
+function renderRejoinJoinUI() {
+  const isExisting = state.joinMode === "existing";
+  const isWaiting = Boolean(loadPendingRejoin()?.reqId);
+  $$("[data-action='set-join-mode']").forEach((btn) => {
+    const active = btn.dataset.mode === state.joinMode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+    btn.disabled = isWaiting;
+  });
+
+  const newPlayerPanel = $("#join-new-player-panel");
+  newPlayerPanel?.classList.toggle("hidden", isExisting);
+  newPlayerPanel?.querySelectorAll("input, button").forEach((control) => {
+    control.disabled = isExisting;
+  });
+  $("#join-existing-panel")?.classList.toggle("hidden", !isExisting);
+
+  const listEl = $("#rejoin-player-list");
+  if (listEl) {
+    if (!state.rejoinCodeChecked) {
+      listEl.innerHTML = `<div class="text-xs dim">Raumcode eingeben und auf „Spieler laden“ tippen.</div>`;
+    } else if (!state.rejoinCandidates.length) {
+      listEl.innerHTML = `<div class="text-xs dim">Keine aktiven Spieler gefunden (falls entfernt, kann der Host dich zurückholen).</div>`;
+    } else {
+      listEl.innerHTML = state.rejoinCandidates.map((player) => `
+        <button type="button"
+                class="rejoin-player-option ${state.selectedRejoinPid === player.id ? "is-selected" : ""}"
+                data-action="pick-rejoin-player"
+                data-player-id="${escapeHtml(player.id)}">
+          <span>
+            <strong>${escapeHtml(player.name)}</strong>
+            ${player.isAdmin ? `<span class="badge badge-gold">Admin</span>` : ""}
+            ${player.paused ? `<span class="text-xs dim"> · pausiert</span>` : ""}
+          </span>
+          <span class="text-xs">${state.selectedRejoinPid === player.id ? "✓" : "Auswählen"}</span>
+        </button>
+      `).join("");
+    }
+  }
+
+  const sendBtn = $("[data-action='request-rejoin']");
+  if (sendBtn) sendBtn.disabled = !(state.rejoinCodeChecked && state.selectedRejoinPid);
+}
+
+async function submitRejoinRequest() {
+  const code = state.rejoinCodeChecked;
+  const targetPid = state.selectedRejoinPid;
+  const target = state.rejoinCandidates.find((player) => player.id === targetPid);
+  if (!code || !target) return;
+  if (normalizeRoomCode($("#join-code").value) !== code) {
+    showToast("Der Raumcode wurde geändert. Bitte die Spieler erneut laden.", "error");
+    state.rejoinCodeChecked = null;
+    state.rejoinCandidates = [];
+    state.selectedRejoinPid = null;
+    renderRejoinJoinUI();
+    return;
+  }
+
+  const deviceToken = getDeviceToken();
+  const note = ($("#rejoin-note")?.value || "").trim().slice(0, 40);
+  const reqId = `rq_${deviceToken.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 28)}`;
+  const reqRef = fb.ref(fb.db, `rooms/${code}/rejoinRequests/${reqId}`);
+  const pending = { code, reqId, targetPid, targetName: target.name };
+
+  try {
+    await fb.set(reqRef, {
+      reqId,
+      targetPid,
+      targetName: target.name,
+      deviceToken,
+      note,
+      status: "pending",
+      createdAt: Date.now(),
+      decidedAt: null,
+      decidedBy: null
+    });
+    savePendingRejoin(pending);
+    watchPendingRejoin(pending);
+  } catch (error) {
+    console.error("Gerätewechsel-Anfrage konnte nicht gesendet werden:", error);
+    showToast("Anfrage konnte nicht gesendet werden.", "error");
+    renderRejoinJoinUI();
+  }
+}
+
+function watchPendingRejoin(pending) {
+  stopRejoinWatcher();
+  if (!pending?.code || !pending?.reqId) return;
+
+  renderRejoinJoinUI();
+  $("#join-existing-panel")?.classList.add("hidden");
+  $("#rejoin-waiting-panel")?.classList.remove("hidden");
+  const waitingText = $("#rejoin-waiting-text");
+  if (waitingText) waitingText.textContent = `Warte auf Admin-Freigabe für ${pending.targetName}…`;
+
+  const reqRef = fb.ref(fb.db, `rooms/${pending.code}/rejoinRequests/${pending.reqId}`);
+  rejoinWatchUnsub = fb.onValue(reqRef, async (snap) => {
+    const request = snap.val();
+    if (!request) {
+      stopRejoinWatcher();
+      savePendingRejoin(null);
+      $("#rejoin-waiting-panel")?.classList.add("hidden");
+      renderRejoinJoinUI();
+      showToast("Anfrage wurde beendet oder abgebrochen.");
+      return;
+    }
+
+    if (request.deviceToken !== getDeviceToken()) {
+      stopRejoinWatcher();
+      savePendingRejoin(null);
+      $("#rejoin-waiting-panel")?.classList.add("hidden");
+      renderRejoinJoinUI();
+      showToast("Diese Gerätewechsel-Anfrage gehört zu einem anderen Gerät.", "error");
+      return;
+    }
+
+    if (request.status === "rejected") {
+      stopRejoinWatcher();
+      savePendingRejoin(null);
+      try {
+        await fb.set(reqRef, null);
+      } catch (error) {
+        console.error("Abgelehnte Gerätewechsel-Anfrage konnte nicht entfernt werden:", error);
+        showToast("Abgelehnte Anfrage konnte nicht aus dem Raum entfernt werden.", "error");
+      }
+      $("#rejoin-waiting-panel")?.classList.add("hidden");
+      renderRejoinJoinUI();
+      showToast(`Freigabe für ${request.targetName} wurde abgelehnt.`, "error");
+      return;
+    }
+
+    if (request.status === "approved") {
+      stopRejoinWatcher();
+      savePendingRejoin(null);
+      try {
+        await fb.set(reqRef, null);
+      } catch (error) {
+        console.error("Freigegebene Gerätewechsel-Anfrage konnte nicht entfernt werden:", error);
+        showToast("Freigegebene Anfrage konnte nicht aus dem Raum entfernt werden.", "error");
+      }
+      $("#rejoin-waiting-panel")?.classList.add("hidden");
+      try {
+        await completeRejoinSession(pending.code, request.targetPid);
+        showToast(`Wieder verbunden als ${request.targetName}!`, "success");
+      } catch (error) {
+        console.error("Spielerprofil konnte nach Freigabe nicht geöffnet werden:", error);
+        showToast("Freigabe erhalten, aber das Spielerprofil konnte nicht geöffnet werden.", "error");
+      }
+    }
+  }, (error) => {
+    console.error("Warten auf Gerätewechsel-Freigabe fehlgeschlagen:", error);
+    showToast("Verbindung zur Freigabe-Anfrage unterbrochen.", "error");
+  });
+}
+
+async function completeRejoinSession(roomCode, playerId) {
+  stopRejoinWatcher();
+  state.roomCode = roomCode;
+  state.playerId = playerId;
+  state.actingPlayerId = null;
+  state.room = null;
+  state.isPinHost = isLocalHostFor(roomCode);
+  syncHostStatus({ announce: false });
+  saveSession(roomCode, playerId);
+  subscribeRoom(roomCode);
+}
+
+async function cancelPendingRejoin() {
+  const pending = loadPendingRejoin();
+  stopRejoinWatcher();
+
+  if (pending?.code && pending?.reqId) {
+    try {
+      await fb.set(fb.ref(fb.db, `rooms/${pending.code}/rejoinRequests/${pending.reqId}`), null);
+    } catch (error) {
+      console.error("Gerätewechsel-Anfrage konnte nicht abgebrochen werden:", error);
+      watchPendingRejoin(pending);
+      showToast("Anfrage konnte nicht abgebrochen werden. Du wartest weiter.", "error");
+      return;
+    }
+  }
+
+  savePendingRejoin(null);
+  $("#rejoin-waiting-panel")?.classList.add("hidden");
+  renderRejoinJoinUI();
+}
+
+function renderRejoinAdminBanner() {
+  const el = $("#rejoin-admin-banner");
+  if (!el) return;
+
+  if (!state.isHost || !state.roomCode) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  const pendingRequests = Object.values(state.room?.rejoinRequests || {})
+    .filter((request) => request && request.status === "pending")
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+
+  if (!pendingRequests.length) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  el.classList.remove("hidden");
+  el.innerHTML = pendingRequests.map((request) => {
+    const target = state.room?.players?.[request.targetPid];
+    const needsPinHost = Boolean(target?.isAdmin && !state.isPinHost);
+    return `
+      <div class="rejoin-banner-card">
+        <div>
+          <div class="text-sm"><strong>🔄 Gerätewechsel: ${escapeHtml(request.targetName)}</strong>${target?.isAdmin ? ` <span class="badge badge-gold">Admin</span>` : ""}</div>
+          <div class="text-xs muted">${request.note ? `${escapeHtml(request.note)} · ` : ""}${formatTime(request.createdAt)}</div>
+          ${needsPinHost ? `<div class="text-xs text-bad">Darf nur der Haupt-Host (PIN) freigeben.</div>` : ""}
+        </div>
+        <div class="row-wrap">
+          <button type="button" class="btn btn-primary btn-sm" data-action="rejoin-decide" data-req-id="${escapeHtml(request.reqId)}" data-approve="1" ${needsPinHost ? "disabled" : ""}>Annehmen</button>
+          <button type="button" class="btn btn-danger btn-sm" data-action="rejoin-decide" data-req-id="${escapeHtml(request.reqId)}" data-approve="0" ${needsPinHost ? "disabled" : ""}>Ablehnen</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+async function decideRejoinRequest(reqId, approve) {
+  if (!state.isHost) return false;
+  const request = state.room?.rejoinRequests?.[reqId];
+  if (!request || request.status !== "pending") return false;
+
+  const target = state.room?.players?.[request.targetPid];
+  if (!target || target.removed) {
+    await fb.set(roomRef(`rejoinRequests/${reqId}`), null);
+    showToast("Spieler existiert nicht mehr oder wurde entfernt.", "error");
+    return true;
+  }
+
+  if (target.isAdmin && !state.isPinHost) {
+    showToast("Nur der Haupt-Host (PIN) darf einen Admin freigeben.", "error");
+    return false;
+  }
+
+  const approverName = getEffectivePlayer()?.name || "Host";
+  if (approve) {
+    await fb.update(roomRef(`players/${request.targetPid}`), {
+      activeDeviceToken: request.deviceToken
+    });
+  }
+
+  await fb.update(roomRef(`rejoinRequests/${reqId}`), {
+    status: approve ? "approved" : "rejected",
+    decidedAt: Date.now(),
+    decidedBy: approverName
+  });
+
+  await addFeed(
+    "admin",
+    approve
+      ? `${target.name} wurde auf einem neuen Gerät freigegeben.`
+      : `Gerätewechsel-Anfrage für ${target.name} wurde abgelehnt.`,
+    true,
+    { playerId: request.targetPid }
+  );
+  showToast(approve ? `${target.name} freigegeben` : "Anfrage abgelehnt", approve ? "success" : "");
+  return true;
 }
 
 /* =========================================================
@@ -822,6 +1303,7 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
     wheelHandicapHistoryIds: skipped ? [] : [...(p.activeThisHole?.wheelHandicapHistoryIds || [])],
     hasGegenwind,
     skipped: Boolean(skipped),
+    kulanzSkip: false,
     fullSpill: false,
     deliberateSpill: false,
     locked: true,
@@ -877,7 +1359,7 @@ async function evaluateHoleIfReady(holeId, force = false) {
 
     const contenders = activePlayers
       .map((p) => ({ id: p.id, sc: curr.scores[p.id] }))
-      .filter((x) => x.sc?.locked && !x.sc.skipped && !x.sc.fullSpill && !x.sc.deliberateSpill)
+      .filter((x) => x.sc?.locked && !x.sc.skipped && !x.sc.kulanzSkip && !x.sc.fullSpill && !x.sc.deliberateSpill)
       .map((x) => ({
         id: x.id,
         effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
@@ -934,7 +1416,62 @@ async function evaluateHoleIfReady(holeId, force = false) {
   }
 }
 
-async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, fullSpill, deliberateSpill }) {
+async function reconcileEvaluatedHole(holeId) {
+  const h = state.room?.holes?.[holeId];
+  if (!h?.evaluated) return;
+
+  const playersSnap = await fb.get(roomRef("players"));
+  const latestPlayers = playersSnap.val() || {};
+  const activeIds = Object.entries(latestPlayers)
+    .filter(([, pl]) => pl && !pl.removed && !pl.paused)
+    .map(([id]) => id);
+  let oldWinnerIds = [];
+  let newWinnerIds = [];
+
+  const txRes = await fb.runTransaction(roomRef(`holes/${holeId}`), (curr) => {
+    if (!curr || !curr.evaluated) return curr;
+    oldWinnerIds = Array.isArray(curr.winnerIds) ? [...curr.winnerIds] : [];
+    curr.scores = curr.scores || {};
+
+    const contenders = activeIds
+      .map((id) => ({ id, sc: curr.scores[id] }))
+      .filter((x) => x.sc?.locked && !x.sc.skipped && !x.sc.kulanzSkip && !x.sc.fullSpill && !x.sc.deliberateSpill)
+      .map((x) => ({
+        id: x.id,
+        effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
+      }));
+
+    if (contenders.length > 0) {
+      const minSips = Math.min(...contenders.map((c) => c.effSips));
+      newWinnerIds = contenders.filter((c) => c.effSips === minSips).map((c) => c.id);
+      curr.bossId = newWinnerIds.includes(curr.bossId) ? curr.bossId : cryptoPick(newWinnerIds);
+    } else {
+      newWinnerIds = [];
+      curr.bossId = null;
+    }
+
+    Object.keys(curr.scores).forEach((pid) => {
+      if (curr.scores[pid]) curr.scores[pid].crown = newWinnerIds.includes(pid);
+    });
+    curr.winnerIds = newWinnerIds;
+    return curr;
+  });
+
+  if (txRes.committed) {
+    const removed = oldWinnerIds.filter((id) => !newWinnerIds.includes(id));
+    const added = newWinnerIds.filter((id) => !oldWinnerIds.includes(id));
+    await Promise.all([
+      ...removed.map((wid) =>
+        fb.runTransaction(roomRef(`players/${wid}/crowns`), (c) => Math.max(0, (Number(c) || 0) - 1))
+      ),
+      ...added.map((wid) =>
+        fb.runTransaction(roomRef(`players/${wid}/crowns`), (c) => (Number(c) || 0) + 1)
+      )
+    ]);
+  }
+}
+
+async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, kulanzSkip, fullSpill, deliberateSpill }) {
   const h = state.room?.holes?.[holeId];
   const target = state.room?.players?.[targetPid];
   if (!h || !target) return;
@@ -948,16 +1485,20 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
       ? existingScore.hasGegenwind
       : (target.activeThisHole?.curses || []).includes("gegenwind")
   );
-  const isSpecialOut = Boolean(skipped || fullSpill || deliberateSpill);
+  const isSpecialOut = Boolean(skipped || kulanzSkip || fullSpill || deliberateSpill);
 
   let effectiveScore = 0;
   let finalSips = Math.max(0, Number(actualSips) || 0);
-  if (skipped || deliberateSpill) {
+  let label = "";
+
+  if (skipped || fullSpill || deliberateSpill) {
     effectiveScore = calcSkipScore(h.deckel);
     finalSips = 0;
-  } else if (fullSpill) {
+    label = deliberateSpill ? "Absichtlich umgeworfen" : fullSpill ? "Volles Glas verschüttet" : "Skip";
+  } else if (kulanzSkip) {
     effectiveScore = Number(h.deckel) || 3;
     finalSips = 0;
+    label = "Kulanz-Skip";
   } else {
     if (finalSips < 1) finalSips = 1;
     effectiveScore = calcHoleDrinkScore({
@@ -978,6 +1519,7 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
       : [...(existingScore?.wheelHandicapHistoryIds || target.activeThisHole?.wheelHandicapHistoryIds || [])],
     hasGegenwind,
     skipped: Boolean(skipped),
+    kulanzSkip: Boolean(kulanzSkip),
     fullSpill: Boolean(fullSpill),
     deliberateSpill: Boolean(deliberateSpill),
     locked: true,
@@ -985,63 +1527,22 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
     editedByAdminAt: Date.now()
   });
 
-  // Bei bereits ausgewertetem Loch Kronen, Sieger & Loch-Boss konsistent nachziehen
-  if (h.evaluated) {
-    const playersSnap = await fb.get(roomRef("players"));
-    const latestPlayers = playersSnap.val() || {};
-    const activeIds = Object.entries(latestPlayers)
-      .filter(([, pl]) => pl && !pl.removed && !pl.paused)
-      .map(([id]) => id);
-    let oldWinnerIds = [];
-    let newWinnerIds = [];
-    let newBossId = h.bossId || null;
+  if (h.evaluated) await reconcileEvaluatedHole(holeId);
 
-    const txRes = await fb.runTransaction(roomRef(`holes/${holeId}`), (curr) => {
-      if (!curr || !curr.evaluated) return curr;
-      oldWinnerIds = Array.isArray(curr.winnerIds) ? [...curr.winnerIds] : [];
-      curr.scores = curr.scores || {};
-
-      const contenders = activeIds
-        .map((id) => ({ id, sc: curr.scores[id] }))
-        .filter((x) => x.sc?.locked && !x.sc.skipped && !x.sc.fullSpill && !x.sc.deliberateSpill)
-        .map((x) => ({
-          id: x.id,
-          effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
-        }));
-
-      if (contenders.length > 0) {
-        const minSips = Math.min(...contenders.map((c) => c.effSips));
-        newWinnerIds = contenders.filter((c) => c.effSips === minSips).map((c) => c.id);
-        newBossId = newWinnerIds.includes(curr.bossId) ? curr.bossId : cryptoPick(newWinnerIds);
-      } else {
-        newWinnerIds = [];
-        newBossId = null;
-      }
-
-      Object.keys(curr.scores).forEach((pid) => {
-        if (curr.scores[pid]) curr.scores[pid].crown = newWinnerIds.includes(pid);
-      });
-      curr.winnerIds = newWinnerIds;
-      curr.bossId = newBossId;
-      return curr;
-    });
-
-    if (txRes.committed) {
-      const removed = oldWinnerIds.filter((id) => !newWinnerIds.includes(id));
-      const added = newWinnerIds.filter((id) => !oldWinnerIds.includes(id));
-      await Promise.all([
-        ...removed.map((wid) =>
-          fb.runTransaction(roomRef(`players/${wid}/crowns`), (c) => Math.max(0, (Number(c) || 0) - 1))
-        ),
-        ...added.map((wid) =>
-          fb.runTransaction(roomRef(`players/${wid}/crowns`), (c) => (Number(c) || 0) + 1)
-        )
-      ]);
-    }
-  }
-
-  await addFeed("admin", `Host hat Score von ${target.name} an Loch ${h.order} auf ${formatScore(effectiveScore)} korrigiert.`, true);
+  const suffix = label ? ` (${label})` : "";
+  await addFeed("admin", `Host hat Score von ${target.name} an Loch ${h.order} auf ${formatScore(effectiveScore)}${suffix} korrigiert.`, true, { playerId: targetPid });
   showToast("Score aktualisiert", "success");
+}
+
+async function adminRemovePlayerScore(holeId, targetPid) {
+  const h = state.room?.holes?.[holeId];
+  const target = state.room?.players?.[targetPid];
+  if (!h || !target) return;
+
+  await fb.remove(roomRef(`holes/${holeId}/scores/${targetPid}`));
+  if (h.evaluated) await reconcileEvaluatedHole(holeId);
+  await addFeed("admin", `Host hat Score von ${target.name} an Loch ${h.order} entfernt.`, true, { playerId: targetPid });
+  showToast("Score entfernt", "success");
 }
 
 /* =========================================================
@@ -1444,14 +1945,20 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
 
 async function triggerCourtWheelSpin() {
   const currCase = state.room?.court?.activeCase;
-  if (!currCase || currCase.status !== "pending") return;
+  if (!currCase || currCase.status !== "pending") return false;
+
+  const isAccused = effectivePlayerId() === currCase.accusedId || state.playerId === currCase.accusedId;
+  if (!state.isHost && !isAccused) {
+    showToast("Nur der Betroffene oder der Admin darf das Glücksrad drehen.", "error");
+    return false;
+  }
 
   const accused = state.room?.players?.[currCase.accusedId];
-  if (!accused) return;
+  if (!accused) return false;
 
   // Gelbe Karte aktiv? -> Sofort +2 statt Rad zu drehen!
   if (accused.yellowCard) {
-    await applyCourtOutcome({
+    return applyCourtOutcome({
       expectedStatus: "pending",
       resolutionType: "yellow_trigger",
       outcome: {
@@ -1483,31 +1990,41 @@ async function triggerCourtWheelSpin() {
     };
   });
 
-  if (!tx.committed) return;
+  if (!tx.committed) return false;
   await addFeed("court", `🎡 Das Glücksrad dreht sich für ${accused.name}…`);
+  return true;
 }
 
-async function toggleHistoryEntryUndo(historyId, shouldUndo) {
-  const visibleEntry = state.room?.court?.history?.[historyId];
-  if (!visibleEntry || Boolean(visibleEntry.undone) === shouldUndo) return;
-  const actionLabel = shouldUndo ? "widerrufen (Undo)" : "wieder aktivieren (Redo)";
-  const confirmed = await confirmAction({
-    title: shouldUndo ? "Urteil widerrufen (Undo)?" : "Undo rückgängig machen (Redo)?",
-    message: `„${visibleEntry.reason || "Eintrag"}“ für ${visibleEntry.playerName || state.room?.players?.[visibleEntry.accusedId]?.name || "Spieler"} wirklich ${actionLabel}? Die Scorecard rechnet sofort neu.`,
-    confirmText: shouldUndo ? "Ja, Undo" : "Ja, Redo",
-    cancelText: "Abbrechen",
-    danger: shouldUndo
-  });
-  if (!confirmed) return;
+async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = false, silent = false } = {}) {
+  if (!state.isHost) return false;
+  const freshHistSnap = await fb.get(roomRef("court/history"));
+  const freshHistMap = freshHistSnap.val() || {};
+  const visibleEntry = freshHistMap[historyId];
+  if (!visibleEntry || Boolean(visibleEntry.undone) === shouldUndo) return false;
 
+  const targetPid = visibleEntry.accusedId || visibleEntry.playerId;
+  if (!targetPid) return false;
+  if (!skipConfirm) {
+    const actionLabel = shouldUndo ? "widerrufen (Undo)" : "wieder aktivieren (Redo)";
+    const confirmed = await confirmAction({
+      title: shouldUndo ? "Urteil widerrufen (Undo)?" : "Undo rückgängig machen (Redo)?",
+      message: `„${visibleEntry.reason || "Eintrag"}“ für ${visibleEntry.playerName || state.room?.players?.[targetPid]?.name || "Spieler"} wirklich ${actionLabel}? Die Scorecard rechnet sofort neu.`,
+      confirmText: shouldUndo ? "Ja, Undo" : "Ja, Redo",
+      cancelText: "Abbrechen",
+      danger: shouldUndo
+    });
+    if (!confirmed) return false;
+  }
+
+  const freshPlayerSnap = await fb.get(roomRef(`players/${targetPid}`));
+  const freshPlayer = freshPlayerSnap.val();
   let entrySnapshot = null;
   let updatedEntry = null;
   const tx = await fb.runTransaction(roomRef(`court/history/${historyId}`), (current) => {
     if (!current || Boolean(current.undone) === shouldUndo) return;
     entrySnapshot = { ...current };
-    const player = state.room?.players?.[current.accusedId];
     const undoBucket = ["activeThisHole", "pendingNextHole", "pendingAfterNext"]
-      .find((bucket) => player?.[bucket]?.wheelHandicapHistoryIds?.includes(historyId));
+      .find((bucket) => freshPlayer?.[bucket]?.wheelHandicapHistoryIds?.includes(historyId));
     updatedEntry = {
       ...current,
       undone: shouldUndo,
@@ -1517,30 +2034,27 @@ async function toggleHistoryEntryUndo(historyId, shouldUndo) {
     };
     return updatedEntry;
   });
-  if (!tx.committed || !entrySnapshot || !updatedEntry) return;
+  if (!tx.committed || !entrySnapshot || !updatedEntry) return false;
 
-  const playerId = entrySnapshot.accusedId;
-  const historyAfterToggle = Object.entries(state.room?.court?.history || {})
-    .map(([id, entry]) => id === historyId ? { id, ...updatedEntry } : { id, ...(entry || {}) });
-  if (!historyAfterToggle.some((entry) => entry.id === historyId)) {
-    historyAfterToggle.push({ id: historyId, ...updatedEntry });
-  }
-  const yellowEntries = historyAfterToggle
-    .filter((entry) => (entry.accusedId || entry.playerId) === playerId && !entry.undone)
+  const allPlayerHistory = Object.entries(freshHistMap)
+    .map(([id, entry]) => id === historyId ? { id, ...updatedEntry } : { id, ...(entry || {}) })
+    .filter((entry) => (entry.accusedId || entry.playerId) === targetPid)
     .sort((a, b) => (a.ts || 0) - (b.ts || 0));
-  const hasYellowCardHistory = yellowEntries.some((entry) => entry.yellowCardSet || entry.yellowCardCleared);
-  let yellowCard = Boolean(state.room?.players?.[playerId]?.yellowCard);
+  const hasYellowCardHistory = allPlayerHistory.some((entry) => entry.yellowCardSet || entry.yellowCardCleared);
+  let yellowCard = Boolean(freshPlayer?.yellowCard);
   if (hasYellowCardHistory) {
-    for (const entry of yellowEntries) {
+    yellowCard = false;
+    for (const entry of allPlayerHistory) {
+      if (entry.undone) continue;
       if (entry.yellowCardSet) yellowCard = true;
       if (entry.yellowCardCleared) yellowCard = false;
     }
   }
 
   const appliedToLockedScore = Object.values(state.room?.holes || {}).some((hole) =>
-    hole?.scores?.[playerId]?.wheelHandicapHistoryIds?.includes(historyId)
+    hole?.scores?.[targetPid]?.wheelHandicapHistoryIds?.includes(historyId)
   );
-  const playerTx = await fb.runTransaction(roomRef(`players/${playerId}`), (player) => {
+  const playerTx = await fb.runTransaction(roomRef(`players/${targetPid}`), (player) => {
     if (!player) return;
     const direction = shouldUndo ? -1 : 1;
     player.penaltiesTotal = Math.max(
@@ -1580,16 +2094,260 @@ async function toggleHistoryEntryUndo(historyId, shouldUndo) {
   });
   if (!playerTx.committed) throw new Error("Spielerwerte für Undo/Redo konnten nicht aktualisiert werden.");
 
-  const playerName = state.room?.players?.[playerId]?.name || "Spieler";
-  const verb = shouldUndo ? "Undo" : "Redo";
-  await addFeed("court", `${verb}: ${playerName} (${entrySnapshot.label || entrySnapshot.reason}).`, true);
-  showToast(shouldUndo ? "Urteil rückgängig gemacht" : "Urteil wiederhergestellt", "success");
+  if (!silent) {
+    const playerName = state.room?.players?.[targetPid]?.name || "Spieler";
+    const verb = shouldUndo ? "Undo" : "Redo";
+    await addFeed("court", `${verb}: ${playerName} (${entrySnapshot.label || entrySnapshot.reason}).`, true, { playerId: targetPid });
+    showToast(shouldUndo ? "Urteil rückgängig gemacht" : "Urteil wiederhergestellt", "success");
+  }
+  return true;
+}
+
+function toggleHistoryEntryUndo(historyId, shouldUndo) {
+  return applyHistoryUndoState(historyId, shouldUndo);
+}
+
+function openPlayerCleanupModal(targetPid) {
+  if (!state.isHost) return;
+  const player = state.room?.players?.[targetPid];
+  if (!player) return;
+
+  const holes = getSortedHoles(state.room);
+  const allHistory = Object.entries(state.room?.court?.history || {})
+    .map(([id, h]) => ({ id, ...(h || {}) }))
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+
+  const asAccuser = allHistory.filter((h) => h.accuserId === targetPid && (h.accusedId || h.playerId) !== targetPid);
+  const asAccuserActive = asAccuser.filter((h) => !h.undone);
+  const asAccused = allHistory.filter((h) => (h.accusedId || h.playerId) === targetPid);
+  const asAccusedActive = asAccused.filter((h) => !h.undone);
+  const playerScores = holes.filter((h) => h.scores?.[targetPid]?.locked);
+  const playerCheckIns = holes.filter((h) => h.checkIns?.[targetPid]);
+
+  const rawName = String(player.name || "").trim();
+  const escName = rawName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const nameRe = rawName ? new RegExp(`(^|[^\\p{L}\\p{N}])${escName}($|[^\\p{L}\\p{N}])`, "iu") : null;
+  const feedMatches = Object.entries(state.room?.liveFeed || {})
+    .map(([id, ev]) => ({ id, ...(ev || {}) }))
+    .filter((ev) => ev.playerId === targetPid || (nameRe && nameRe.test(String(ev.text || ""))))
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+  const visibleFeedMatches = feedMatches.slice(0, 30);
+
+  const openCase = state.room?.court?.activeCase;
+  const caseInvolvesPlayer = Boolean(
+    openCase &&
+    ["pending", "spinning"].includes(openCase.status) &&
+    (openCase.accuserId === targetPid || openCase.accusedId === targetPid)
+  );
+
+  openModal({
+    title: `Einträge bereinigen: ${player.name}`,
+    bodyHtml: `
+      <div class="text-xs muted">
+        Hier kannst du einzelne Aktionen oder Spam-Meldungen sauber entfernen.
+        Alle anderen Daten bleiben gespeichert${player.removed ? " (Spieler ist aktuell entfernt)" : ""}.
+      </div>
+
+      ${caseInvolvesPlayer ? `
+        <div class="cleanup-section" style="border-color:rgba(224,90,90,0.5);">
+          <div class="row-between">
+            <strong class="text-sm text-bad">Offener Gerichts-Fall beteiligt</strong>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-cleanup-cancel-case">Fall abbrechen</button>
+          </div>
+          <div class="text-xs muted">${escapeHtml(openCase.reason || "")}</div>
+        </div>
+      ` : ""}
+
+      <div class="cleanup-section">
+        <div class="row-between mb-2">
+          <strong class="text-sm">Petz-Meldungen von ${escapeHtml(player.name)} (${asAccuserActive.length} aktiv)</strong>
+          ${asAccuserActive.length ? `<button type="button" class="btn btn-danger btn-sm" id="btn-cleanup-undo-accuser">Alle widerrufen</button>` : ""}
+        </div>
+        ${asAccuser.length ? asAccuser.map((h) => `
+          <div class="cleanup-item ${h.undone ? "is-undone" : ""}">
+            <div>
+              <div class="text-xs"><strong>${escapeHtml(state.room.players?.[h.accusedId]?.name || h.playerName || "?")}:</strong> ${escapeHtml(h.label || h.reason)}</div>
+              <div class="text-xs dim">${escapeHtml(h.reason || "")} · ${formatTime(h.ts)}</div>
+            </div>
+            <button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-cleanup-undo="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">${h.undone ? "Redo" : "Undo"}</button>
+          </div>
+        `).join("") : `<div class="text-xs dim">Keine Meldungen gegen andere.</div>`}
+      </div>
+
+      <div class="cleanup-section">
+        <div class="row-between mb-2">
+          <strong class="text-sm">Urteile &amp; Strafen für ${escapeHtml(player.name)} (${asAccusedActive.length} aktiv)</strong>
+          ${asAccusedActive.length ? `<button type="button" class="btn btn-danger btn-sm" id="btn-cleanup-undo-accused">Alle widerrufen</button>` : ""}
+        </div>
+        ${asAccused.length ? asAccused.map((h) => `
+          <div class="cleanup-item ${h.undone ? "is-undone" : ""}">
+            <div>
+              <div class="text-xs"><strong>${escapeHtml(h.emoji || "⚖️")} ${escapeHtml(h.label || h.reason)}</strong></div>
+              <div class="text-xs dim">${escapeHtml(h.reason || "")} · ${formatTime(h.ts)}</div>
+            </div>
+            <button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-cleanup-undo="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">${h.undone ? "Redo" : "Undo"}</button>
+          </div>
+        `).join("") : `<div class="text-xs dim">Keine Urteile oder Fix-Strafen.</div>`}
+      </div>
+
+      <div class="cleanup-section">
+        <strong class="text-sm">Loch-Scores (${playerScores.length}) &amp; Check-ins (${playerCheckIns.length})</strong>
+        <div class="stack-sm mt-2">
+          ${playerScores.map((h) => {
+            const sc = h.scores[targetPid];
+            return `
+              <div class="cleanup-item">
+                <div class="text-xs"><strong>Loch ${h.order}:</strong> ${escapeHtml(h.name)} (${formatScore(sc.effectiveScore)})</div>
+                <div class="row">
+                  <button type="button" class="btn btn-secondary btn-sm" data-cleanup-edit-score="${escapeHtml(h.id)}">Ändern</button>
+                  <button type="button" class="btn btn-danger btn-sm" data-cleanup-del-score="${escapeHtml(h.id)}">Löschen</button>
+                </div>
+              </div>
+            `;
+          }).join("") || `<div class="text-xs dim">Keine gespeicherten Scores.</div>`}
+          ${playerCheckIns.map((h) => `
+            <div class="cleanup-item">
+              <div class="text-xs">Check-in · Loch ${h.order}: ${escapeHtml(h.name)}</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-cleanup-del-checkin="${escapeHtml(h.id)}">Entfernen</button>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+
+      <div class="cleanup-section">
+        <div class="row-between mb-2">
+          <strong class="text-sm">Live-Feed-Einträge (${feedMatches.length})${feedMatches.length > 30 ? " · letzte 30 angezeigt" : ""}</strong>
+          ${feedMatches.length ? `<button type="button" class="btn btn-danger btn-sm" id="btn-cleanup-del-feed-all">Alle löschen</button>` : ""}
+        </div>
+        ${feedMatches.length ? visibleFeedMatches.map((ev) => `
+          <div class="cleanup-item">
+            <div class="text-xs">${escapeHtml(ev.text || "")} <span class="dim">· ${formatTime(ev.ts)}</span></div>
+            <button type="button" class="btn btn-secondary btn-sm" data-cleanup-del-feed="${escapeHtml(ev.id)}">✕</button>
+          </div>
+        `).join("") : `<div class="text-xs dim">Keine passenden Feed-Einträge.</div>`}
+      </div>
+    `,
+    footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Fertig</button>`,
+    onMount: (root) => {
+      $("#btn-cleanup-cancel-case", root)?.addEventListener("click", async () => {
+        const ok = await confirmAction({
+          title: "Offenen Gerichts-Fall abbrechen?",
+          message: "Der laufende Fall wird ohne Strafe geschlossen.",
+          confirmText: "Abbrechen",
+          cancelText: "Zurück",
+          danger: true
+        });
+        if (!ok) return;
+        await fb.set(roomRef("court/activeCase"), null);
+        await addFeed("court", `Host hat den offenen Gerichts-Fall (bez. ${player.name}) abgebrochen.`, true, { playerId: targetPid });
+        openPlayerCleanupModal(targetPid);
+      });
+
+      $$("[data-cleanup-undo]", root).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          await applyHistoryUndoState(btn.dataset.cleanupUndo, btn.dataset.shouldUndo === "true");
+          openPlayerCleanupModal(targetPid);
+        });
+      });
+
+      $("#btn-cleanup-undo-accuser", root)?.addEventListener("click", async () => {
+        const ok = await confirmAction({
+          title: "Alle Meldungen widerrufen?",
+          message: `${asAccuserActive.length} aktive Meldung(en) von ${player.name} werden rückgängig gemacht.`,
+          confirmText: "Alle widerrufen",
+          cancelText: "Abbrechen",
+          danger: true
+        });
+        if (!ok) return;
+        for (const h of asAccuserActive) {
+          await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true });
+        }
+        await addFeed("court", `Host hat ${asAccuserActive.length} Meldung(en) von ${player.name} bereinigt.`, true, { playerId: targetPid });
+        showToast("Meldungen widerrufen", "success");
+        openPlayerCleanupModal(targetPid);
+      });
+
+      $("#btn-cleanup-undo-accused", root)?.addEventListener("click", async () => {
+        const ok = await confirmAction({
+          title: "Alle Strafen widerrufen?",
+          message: `${asAccusedActive.length} aktive Urteile/Strafen gegen ${player.name} werden rückgängig gemacht.`,
+          confirmText: "Alle widerrufen",
+          cancelText: "Abbrechen",
+          danger: true
+        });
+        if (!ok) return;
+        for (const h of asAccusedActive) {
+          await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true });
+        }
+        await addFeed("court", `Host hat ${asAccusedActive.length} Strafe(n) von ${player.name} widerrufen.`, true, { playerId: targetPid });
+        showToast("Strafen widerrufen", "success");
+        openPlayerCleanupModal(targetPid);
+      });
+
+      $$("[data-cleanup-edit-score]", root).forEach((btn) => {
+        btn.addEventListener("click", () => openAdminEditScoreModal(btn.dataset.cleanupEditScore, targetPid));
+      });
+
+      $$("[data-cleanup-del-score]", root).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const hid = btn.dataset.cleanupDelScore;
+          const ok = await confirmAction({
+            title: "Score löschen?",
+            message: `Score von ${player.name} an Loch ${state.room?.holes?.[hid]?.order || "?"} löschen? Kronen werden automatisch neu abgeglichen.`,
+            confirmText: "Löschen",
+            cancelText: "Abbrechen",
+            danger: true
+          });
+          if (!ok) return;
+          await adminRemovePlayerScore(hid, targetPid);
+          openPlayerCleanupModal(targetPid);
+        });
+      });
+
+      $$("[data-cleanup-del-checkin]", root).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const hid = btn.dataset.cleanupDelCheckin;
+          await fb.remove(roomRef(`holes/${hid}/checkIns/${targetPid}`));
+          showToast("Check-in entfernt", "success");
+          openPlayerCleanupModal(targetPid);
+        });
+      });
+
+      $$("[data-cleanup-del-feed]", root).forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await fb.remove(roomRef(`liveFeed/${btn.dataset.cleanupDelFeed}`));
+          openPlayerCleanupModal(targetPid);
+        });
+      });
+
+      $("#btn-cleanup-del-feed-all", root)?.addEventListener("click", async () => {
+        const ok = await confirmAction({
+          title: "Feed-Einträge löschen?",
+          message: `${feedMatches.length} passende Feed-Einträge wirklich löschen?`,
+          confirmText: "Alle löschen",
+          cancelText: "Abbrechen",
+          danger: true
+        });
+        if (!ok) return;
+        const updates = {};
+        feedMatches.forEach((ev) => { updates[`liveFeed/${ev.id}`] = null; });
+        await fb.update(roomRef(), updates);
+        showToast("Feed-Einträge gelöscht", "success");
+        openPlayerCleanupModal(targetPid);
+      });
+    }
+  });
 }
 
 /* =========================================================
    COURT OVERLAY RENDERING & WHEEL ANIMATION
 ========================================================= */
 function hideCourtOverlay() {
+  if (activeSpinRafId) {
+    cancelAnimationFrame(activeSpinRafId);
+    activeSpinRafId = null;
+  }
   const root = $("#court-modal-root");
   root.classList.add("hidden");
   root.setAttribute("aria-hidden", "true");
@@ -1610,7 +2368,14 @@ function syncCourtOverlay() {
     return;
   }
 
-  // Header-Button blinkt, solange ein offener Fall läuft
+  if (!activeCase || activeCase.status !== "spinning") {
+    if (wheelFinalizeTimer) {
+      clearTimeout(wheelFinalizeTimer);
+      wheelFinalizeTimer = null;
+    }
+    activeSpinTimerId = null;
+  }
+
   $("#btn-petz").classList.toggle("is-live", Boolean(activeCase && activeCase.status !== "resolved"));
 
   if (settings.petzMode === "off" && !activeCase) {
@@ -1629,6 +2394,45 @@ function syncCourtOverlay() {
     return;
   }
 
+  const accused = state.room?.players?.[activeCase.accusedId];
+  const accuser = state.room?.players?.[activeCase.accuserId];
+  const accName = accused?.name || "Spieler";
+  const acName = accuser?.name || "Spieler";
+  const isAccused = effectivePlayerId() === activeCase.accusedId || state.playerId === activeCase.accusedId;
+  const canSpin = state.isHost || isAccused;
+  const canDirect = state.isHost;
+
+  if (activeCase.status === "spinning" && activeCase.spinId && activeSpinTimerId !== activeCase.spinId) {
+    activeSpinTimerId = activeCase.spinId;
+    const spinId = activeCase.spinId;
+    const startedAt = Number(activeCase.spinStartedAt) || Date.now();
+    const isPrimary = activeCase.spinnerId === effectivePlayerId() || activeCase.spinnerId === state.playerId;
+    const targetMs = WHEEL_SPIN_DURATION_MS + WHEEL_HOLD_MS + (isPrimary ? 0 : 850);
+    const delay = Math.max(250, targetMs - (Date.now() - startedAt));
+    if (wheelFinalizeTimer) clearTimeout(wheelFinalizeTimer);
+    wheelFinalizeTimer = setTimeout(async () => {
+      const slice = WHEEL_SLICES[activeCase.targetSliceIdx];
+      if (!slice) {
+        activeSpinTimerId = null;
+        console.error("Ungültiges Glücksrad-Ergebnis:", activeCase.targetSliceIdx);
+        showToast("Glücksrad-Ergebnis konnte nicht geladen werden.", "error");
+        return;
+      }
+      try {
+        await applyCourtOutcome({
+          expectedStatus: "spinning",
+          expectedSpinId: spinId,
+          resolutionType: "wheel",
+          outcome: slice
+        });
+      } catch (error) {
+        activeSpinTimerId = null;
+        console.error("Glücksrad-Urteil konnte nicht gebucht werden:", error);
+        showToast("Glücksrad-Urteil konnte nicht gespeichert werden.", "error");
+      }
+    }, delay);
+  }
+
   if (!shouldShow) {
     hideCourtOverlay();
     return;
@@ -1637,16 +2441,15 @@ function syncCourtOverlay() {
   root.classList.remove("hidden");
   root.setAttribute("aria-hidden", "false");
 
-  // Aktiver Fall existiert
-  const accused = state.room?.players?.[activeCase.accusedId];
-  const accuser = state.room?.players?.[activeCase.accuserId];
-  const accName = accused?.name || "Spieler";
-  const acName = accuser?.name || "Spieler";
   const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}`;
 
-  // Nicht neu rendern, solange exakt dieselbe Phase/Spin-Animation läuft!
   if (state.renderedCourtKey === key) return;
   state.renderedCourtKey = key;
+
+  if (activeSpinRafId) {
+    cancelAnimationFrame(activeSpinRafId);
+    activeSpinRafId = null;
+  }
 
   if (activeCase.status === "pending") {
     const wheelAllowed = settings.petzMode !== "direct_only";
@@ -1668,24 +2471,28 @@ function syncCourtOverlay() {
           </div>
 
           ${wheelAllowed ? `
-            <div class="wheel-stage" style="width:210px;height:210px;">
-              <div class="wheel-pointer"></div>
-              <div class="wheel-rotator">${buildWheelSvg()}</div>
+            <div class="wheel-stage wheel-stage-clean" style="width:236px;height:236px;">
+              <div class="wheel-pointer wheel-pointer-live"></div>
+              <div class="wheel-rotator wheel-rotator-live">${buildWheelSvg()}</div>
               <div class="wheel-hub">⚖️</div>
             </div>
-            <button type="button" class="btn btn-gold btn-block" data-action="court-spin">
-              ${accused?.yellowCard ? "🟡 Gelbe Karte auslösen (+2 direkt)" : "🎡 Glücksrad drehen"}
-            </button>
+            ${canSpin
+              ? `<button type="button" class="btn btn-gold btn-block" data-action="court-spin">
+                   ${accused?.yellowCard ? "🟡 Gelbe Karte auslösen (+2 direkt)" : "🎡 Glücksrad drehen"}
+                 </button>`
+              : `<div class="report-status-box" style="text-align:center;">Wartet darauf, dass <strong>${escapeHtml(accName)}</strong> oder der <strong>Host</strong> das Rad dreht…</div>`}
           ` : ""}
 
-          <div>
-            <div class="section-label mb-2">Oder Direkt-Entscheidung (4 Buttons)</div>
-            <div class="direct-btn-grid">${directBtns}</div>
-          </div>
+          ${canDirect ? `
+            <div>
+              <div class="section-label mb-2">Admin: Direkt-Entscheidung (4 Buttons)</div>
+              <div class="direct-btn-grid">${directBtns}</div>
+            </div>
+          ` : `<div class="text-xs dim" style="text-align:center;">${wheelAllowed ? "Direkt-Strafen kann nur der Host vergeben." : "Wartet auf Direkt-Entscheidung durch den Host."}</div>`}
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-action="dismiss-court">Ausblenden</button>
-          ${state.isHost ? `<button type="button" class="btn btn-ghost" data-action="court-cancel">Fall abbrechen</button>` : ""}
+          ${state.isHost ? `<button type="button" class="btn btn-danger" data-action="court-cancel">Fall abbrechen (für alle)</button>` : ""}
         </div>
       </div>
     `;
@@ -1693,49 +2500,75 @@ function syncCourtOverlay() {
   }
 
   if (activeCase.status === "spinning") {
+    const targetSlice = WHEEL_SLICES[activeCase.targetSliceIdx];
     root.innerHTML = `
-      <div class="modal-backdrop"></div>
+      <div class="modal-backdrop" data-action="dismiss-court"></div>
       <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="Glücksrad dreht sich">
         <div class="modal-header">
           <h3 class="modal-title text-gold">🎡 Glücksrad für ${escapeHtml(accName)}</h3>
+          <button type="button" class="icon-btn" data-action="dismiss-court" aria-label="Nur bei mir ausblenden">✕</button>
         </div>
         <div class="modal-body" style="text-align:center;">
           <div class="text-xs muted">${escapeHtml(activeCase.reason)}</div>
-          <div class="wheel-stage">
-            <div class="wheel-pointer"></div>
-            <div class="wheel-rotator" id="live-wheel-rotator" style="transform:rotate(0deg);">${buildWheelSvg()}</div>
+          <div class="wheel-stage wheel-stage-clean" style="width:274px;height:274px;">
+            <div class="wheel-pointer wheel-pointer-live" id="live-wheel-pointer"></div>
+            <div class="wheel-rotator wheel-rotator-live" id="live-wheel-rotator" style="transform:rotate(0deg);">${buildWheelSvg()}</div>
             <div class="wheel-hub">⛳</div>
           </div>
-          <div class="text-sm text-gold" style="font-weight:700;">Das Urteil fällt gleich…</div>
+          <div id="live-wheel-status" class="text-sm text-gold" style="font-weight:700;">Das Glücksrad dreht sich…</div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="dismiss-court">Im Hintergrund weiterdrehen</button>
         </div>
       </div>
     `;
 
-    // Animation synchron auf allen Geräten starten
-    const spinId = activeCase.spinId;
-    const targetRot = Number(activeCase.targetRotation) || 1800;
+    const targetRot = Number(activeCase.targetRotation) || 2160;
+    const startedAt = Number(activeCase.spinStartedAt) || Date.now();
     const rotEl = $("#live-wheel-rotator", root);
-    if (rotEl) {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          rotEl.style.transform = `rotate(${targetRot}deg)`;
-        });
-      });
-    }
+    const ptrEl = $("#live-wheel-pointer", root);
+    const statusEl = $("#live-wheel-status", root);
+    const step = 360 / WHEEL_SLICES.length;
+    let lastPeg = -1;
+    let clapperResetTimer = null;
 
-    // Nur 1 Gerät bucht (Transaktionsschutz verhindert Doppelbuchung; Host dient als Fallback)
-    if (wheelFinalizeTimer) clearTimeout(wheelFinalizeTimer);
-    const delay = activeCase.spinnerId === effectivePlayerId() ? 4350 : 5100;
-    wheelFinalizeTimer = setTimeout(async () => {
-      const slice = WHEEL_SLICES[activeCase.targetSliceIdx];
-      if (!slice) return;
-      await applyCourtOutcome({
-        expectedStatus: "spinning",
-        expectedSpinId: spinId,
-        resolutionType: "wheel",
-        outcome: slice
-      });
-    }, delay);
+    const tickFrame = () => {
+      const elapsed = Date.now() - startedAt;
+      const t = Math.min(1, Math.max(0, elapsed / WHEEL_SPIN_DURATION_MS));
+      const angle = wheelEaseSuspense(t) * targetRot;
+      if (rotEl) rotEl.style.transform = `rotate(${angle.toFixed(2)}deg)`;
+
+      const peg = Math.floor(angle / step);
+      if (peg !== lastPeg && t < 1) {
+        if (lastPeg !== -1 && ptrEl) {
+          ptrEl.classList.remove("wheel-clapper-hit");
+          void ptrEl.offsetWidth;
+          ptrEl.classList.add("wheel-clapper-hit");
+          if (clapperResetTimer) clearTimeout(clapperResetTimer);
+          clapperResetTimer = setTimeout(() => ptrEl.classList.remove("wheel-clapper-hit"), 95);
+        }
+        lastPeg = peg;
+      }
+
+      if (statusEl) {
+        if (t >= 1 && targetSlice) {
+          statusEl.textContent = `${targetSlice.emoji} ${targetSlice.label}!`;
+          rotEl?.classList.add("is-landed");
+        } else if (t > 0.72) {
+          statusEl.textContent = "Gleich bleibt es stehen… 👀";
+        } else {
+          statusEl.textContent = "Das Glücksrad dreht sich…";
+        }
+      }
+
+      if (t < 1 && state.renderedCourtKey === key) {
+        activeSpinRafId = requestAnimationFrame(tickFrame);
+      } else {
+        activeSpinRafId = null;
+      }
+    };
+
+    activeSpinRafId = requestAnimationFrame(tickFrame);
     return;
   }
 
@@ -1743,11 +2576,11 @@ function syncCourtOverlay() {
     const isDanger = (activeCase.penaltyPointsAdded || 0) > 0 || activeCase.yellowTriggered;
     const isGood = activeCase.sliceId === "freispruch" || activeCase.sliceId === "d_free";
     root.innerHTML = `
-      <div class="modal-backdrop" data-action="court-close-resolved"></div>
+      <div class="modal-backdrop" data-action="dismiss-court"></div>
       <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="Urteil">
         <div class="modal-header">
           <h3 class="modal-title">Urteil: ${escapeHtml(accName)}</h3>
-          <button type="button" class="icon-btn" data-action="court-close-resolved" aria-label="Schließen">✕</button>
+          <button type="button" class="icon-btn" data-action="dismiss-court" aria-label="Nur bei mir ausblenden">✕</button>
         </div>
         <div class="modal-body">
           <div class="wheel-result-box ${isDanger ? "is-danger" : isGood ? "is-good" : ""}">
@@ -1758,7 +2591,8 @@ function syncCourtOverlay() {
           <div class="text-xs dim" style="text-align:center;">Grund: ${escapeHtml(activeCase.reason)} · Entschieden von ${escapeHtml(activeCase.resolvedBy || "?")}</div>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-primary" data-action="court-close-resolved">Weiter spielen</button>
+          <button type="button" class="btn btn-secondary" data-action="dismiss-court">Ausblenden</button>
+          ${state.isHost ? `<button type="button" class="btn btn-primary" data-action="court-close-resolved">Schließen (für alle)</button>` : ""}
         </div>
       </div>
     `;
@@ -2238,7 +3072,16 @@ function openAdminEditScoreModal(holeId, targetPid) {
   const p = state.room?.players?.[targetPid];
   if (!h || !p) return;
   const sc = h.scores?.[targetPid] || {};
-  const currentMode = sc.deliberateSpill ? "deliberate" : sc.fullSpill ? "fullspill" : sc.skipped ? "skip" : "normal";
+  const currentMode = sc.deliberateSpill
+    ? "deliberate"
+    : sc.fullSpill
+      ? "fullspill"
+      : sc.kulanzSkip
+        ? "kulanz"
+        : sc.skipped
+          ? "skip"
+          : "normal";
+  const skipPts = calcSkipScore(h.deckel);
 
   openModal({
     title: "Admin: Score ändern",
@@ -2248,10 +3091,12 @@ function openAdminEditScoreModal(holeId, targetPid) {
         <label for="edit-score-mode">Art des Eintrags</label>
         <select id="edit-score-mode" class="select">
           <option value="normal" ${currentMode === "normal" ? "selected" : ""}>Normale Schlücke</option>
-          <option value="skip" ${currentMode === "skip" ? "selected" : ""}>Skip / Aufgeben (+${calcSkipScore(h.deckel)})</option>
-          <option value="fullspill" ${currentMode === "fullspill" ? "selected" : ""}>Volles Glas verschüttet / Kulanz-Skip (+${h.deckel})</option>
-          <option value="deliberate" ${currentMode === "deliberate" ? "selected" : ""}>Absichtlich umgeworfen (+${calcSkipScore(h.deckel)})</option>
+          <option value="skip" ${currentMode === "skip" ? "selected" : ""}>Skip / Aufgeben (+${skipPts})</option>
+          <option value="kulanz" ${currentMode === "kulanz" ? "selected" : ""}>Kulanz-Skip (+${h.deckel})</option>
+          <option value="fullspill" ${currentMode === "fullspill" ? "selected" : ""}>Volles Glas verschüttet (+${skipPts})</option>
+          <option value="deliberate" ${currentMode === "deliberate" ? "selected" : ""}>Absichtlich umgeworfen (+${skipPts})</option>
         </select>
+        <small class="field-hint">Volles Glas verschüttet &amp; absichtlich geben Deckel + 3 (+${skipPts}). Kulanz-Skip gilt separat bei mündlicher Kulanz (+${h.deckel}).</small>
       </div>
       <div class="field" id="edit-sips-wrap">
         <label for="edit-score-sips">Tatsächliche Schlücke (ohne Handicap)</label>
@@ -2273,6 +3118,7 @@ function openAdminEditScoreModal(holeId, targetPid) {
         await adminUpdatePlayerScore(holeId, targetPid, {
           actualSips: Number($("#edit-score-sips", root).value),
           skipped: mode === "skip",
+          kulanzSkip: mode === "kulanz",
           fullSpill: mode === "fullspill",
           deliberateSpill: mode === "deliberate"
         });
@@ -2291,7 +3137,9 @@ function renderAll() {
 
   $("#header-room-code").textContent = state.roomCode;
   $("#btn-petz").classList.toggle("hidden", settings.petzMode === "off");
+  $("#btn-fix-penalty")?.classList.toggle("hidden", !(state.isHost && settings.fixPenaltiesEnabled));
   $("#nav-rules-badge").classList.toggle("hidden", getActiveFifoList().length === 0);
+  renderRejoinAdminBanner();
 
   const switchBanner = $("#host-switch-banner");
   if (isSwitched()) {
@@ -2332,6 +3180,9 @@ function renderPlayerBadges(p) {
 
 function renderRouteTab() {
   const root = $("#view-route");
+  const activeElement = document.activeElement;
+  const wasSearching = activeElement?.id === "map-search-input";
+  const selStart = wasSearching ? activeElement.selectionStart : null;
   const holes = getSortedHoles(state.room);
   const settings = getSettings();
   const me = getEffectivePlayer();
@@ -2352,18 +3203,35 @@ function renderRouteTab() {
        </div>`
     : "";
 
-  const streetControls = state.mapMode === "street"
-    ? `<div class="row-wrap">
-         <button type="button" class="btn btn-secondary btn-sm" data-action="map-locate">📍 Standort</button>
-         <button type="button" class="btn btn-secondary btn-sm" data-action="map-fit">Route zeigen</button>
-         ${state.isHost && !routeLocked ? `<button type="button" class="btn btn-gold btn-sm" data-action="start-pin-new">+ Pin setzen</button>` : ""}
+  const searchResultsHtml = state.mapSearchResults.length
+    ? `<div class="map-search-results">
+         ${state.mapSearchResults.map((res, idx) => `
+           <button type="button" class="map-search-result" data-action="map-pick-search" data-idx="${idx}">
+             📍 ${escapeHtml(res.label)}
+           </button>
+         `).join("")}
        </div>`
     : "";
 
+  const streetControls = state.mapMode === "street"
+    ? `<div class="row-wrap">
+         <button type="button" class="btn btn-secondary btn-sm" data-action="map-locate" ${state.isLocatingMap ? "disabled" : ""}>${state.isLocatingMap ? "Suche Standort…" : "📍 Standort"}</button>
+         <button type="button" class="btn btn-secondary btn-sm" data-action="map-fit">Route zeigen</button>
+         ${state.isHost && !routeLocked ? `<button type="button" class="btn btn-gold btn-sm" data-action="start-pin-new">+ Pin setzen</button>` : ""}
+       </div>
+       <form id="map-search-form" class="map-search-row">
+         <input id="map-search-input" class="input" type="text" placeholder="Ort / Stadt / Bar suchen…" value="${escapeHtml(state.mapSearchQuery)}" />
+         <button type="submit" class="btn btn-secondary btn-sm">Suchen</button>
+       </form>
+       ${searchResultsHtml}`
+    : "";
+
+  const statusStrip = holes.length > 0 ? buildPlayerMapStatusStrip(state.room, holes, pid) : "";
+
   const mapContent = state.mapMode === "course"
-    ? buildCourseSvg(holes, state.expandedHoleId, pid)
+    ? `${buildCourseSvg(holes, state.expandedHoleId, pid, state.room)}${statusStrip}`
     : (isLeafletAvailable()
-        ? `<div id="leaflet-slot"></div>${pinHintBar}${streetControls}`
+        ? `<div id="leaflet-slot"></div>${pinHintBar}${streetControls}${statusStrip}`
         : `<div class="empty-state">Straßenkarte (Leaflet) konnte nicht geladen werden — Internet prüfen oder „Golfplatz“-Ansicht nutzen.</div>`);
 
   const hybridMapCard = `
@@ -2477,11 +3345,13 @@ function renderRouteTab() {
         const displayedPreload = myScoreItem?.preloadApplied ?? myScore.preloadApplied;
         const resLabel = myScore.skipped
           ? "Skip / Aufgegeben"
-          : myScore.fullSpill
-            ? "Volles Glas verschüttet"
-            : myScore.deliberateSpill
-              ? "Absichtlich umgeworfen"
-              : `${myScore.actualSips} Schluck${myScore.actualSips === 1 ? "" : "e"}`;
+          : myScore.kulanzSkip
+            ? "Kulanz-Skip"
+            : myScore.fullSpill
+              ? "Volles Glas verschüttet"
+              : myScore.deliberateSpill
+                ? "Absichtlich umgeworfen"
+                : `${myScore.actualSips} Schluck${myScore.actualSips === 1 ? "" : "e"}`;
         actionArea = `
           ${stepBar}
           <div class="kpi-box" style="border-color:rgba(52,168,116,0.4);">
@@ -2573,21 +3443,33 @@ function renderRouteTab() {
 
   root.innerHTML = `
     ${miniFeedCard}
-    ${holes.length > 0 ? hybridMapCard : ""}
+    ${(holes.length > 0 || state.isHost) ? hybridMapCard : ""}
     ${holeEmpty}
     ${adminBar}
     ${miniRulesBar}
     <div class="stack">${holeCards}</div>
   `;
 
+  if (wasSearching) {
+    const input = $("#map-search-input", root);
+    if (input) {
+      input.focus();
+      if (typeof selStart === "number") input.setSelectionRange(selStart, selStart);
+    }
+  }
+  $("#map-search-input", root)?.addEventListener("input", (event) => {
+    state.mapSearchQuery = event.target.value;
+  });
+
   // Leaflet flackerfrei im Slot verankern (nur wenn Straßenkarte aktiv)
-  if (holes.length > 0 && state.mapMode === "street") {
+  if ((holes.length > 0 || state.isHost) && state.mapMode === "street") {
     const slot = $("#leaflet-slot", root);
     if (slot) {
       ensureLeafletMap(slot, {
         holes,
         expandedHoleId: state.expandedHoleId,
         myPid: pid,
+        room: state.room,
         onHoleClick: (hid) => {
           state.expandedHoleId = hid;
           renderRouteTab();
@@ -2605,6 +3487,22 @@ function renderRouteTab() {
       });
       setLeafletPinningClass(Boolean(state.pinMode));
     }
+
+    $("#map-search-form", root)?.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const q = $("#map-search-input", root)?.value?.trim() || "";
+      state.mapSearchQuery = q;
+      if (q.length < 2) return showToast("Mind. 2 Zeichen eingeben.");
+      try {
+        state.mapSearchResults = await searchMapPlaces(q);
+        if (!state.mapSearchResults.length) showToast("Kein Ort gefunden.");
+        if (state.room) renderRouteTab();
+      } catch (error) {
+        console.error("Ortssuche gerade nicht erreichbar:", error);
+        showToast("Ortssuche gerade nicht erreichbar.", "error");
+      }
+    });
+
   }
 }
 
@@ -2649,7 +3547,7 @@ function renderScorecardBreakdownTable() {
                 if (!item || item.points == null) return `<td class="col-hole dim">–</td>`;
                 const cls = item.points < 0 ? "score-under" : item.points > 0 ? "score-over" : "";
                 const score = hole.scores?.[row.playerId];
-                const hasHcp = Number(item.preloadApplied) > 0 && !score?.skipped && !score?.fullSpill && !score?.deliberateSpill;
+                const hasHcp = Number(item.preloadApplied) > 0 && !score?.skipped && !score?.kulanzSkip && !score?.fullSpill && !score?.deliberateSpill;
                 const hcpMark = hasHcp
                   ? `<span class="hole-hcp-mark" title="+${escapeHtml(String(item.preloadApplied))} Handicap im Loch eingerechnet">⛳</span>`
                   : "";
@@ -2920,10 +3818,10 @@ function renderRulesTab() {
   `;
 
   // Gerichts-Historie (mit Admin-Undo/Redo)
-  const courtHistory = Object.entries(state.room.court?.history || {})
-    .map(([id, h]) => ({ id, ...h }))
-    .sort((a, b) => (b.ts || 0) - (a.ts || 0))
-    .slice(0, 30);
+  const allCourtHistory = Object.entries(state.room.court?.history || {})
+    .map(([id, h]) => ({ id, ...(h || {}) }))
+    .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  const courtHistory = state.showAllCourtHistory ? allCourtHistory : allCourtHistory.slice(0, 30);
 
   const historyCard = `
     <div class="card">
@@ -2937,11 +3835,12 @@ function renderRulesTab() {
         ${courtHistory.length > 0
           ? courtHistory.map((h) => {
               const name = state.room.players?.[h.accusedId]?.name || h.playerName || "?";
+              const accuserName = h.accuserId ? (state.room.players?.[h.accuserId]?.name || "") : "";
               return `
                 <div class="history-row ${h.undone ? "is-undone" : ""}">
                   <div>
                     <strong>${escapeHtml(h.emoji || "⚖️")} ${escapeHtml(name)}: ${escapeHtml(h.label)}</strong>
-                    <div class="text-xs dim">${escapeHtml(h.reason)} · ${formatTime(h.ts)}</div>
+                    <div class="text-xs dim">${escapeHtml(h.reason)}${accuserName ? ` · gemeldet von ${escapeHtml(accuserName)}` : ""} · ${formatTime(h.ts)}</div>
                   </div>
                   ${state.isHost
                     ? `<button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-action="court-history-toggle" data-history-id="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">
@@ -2953,6 +3852,11 @@ function renderRulesTab() {
             }).join("")
           : `<div class="empty-state" style="padding:12px;">Noch keine Gerichts-Urteile.</div>`}
       </div>
+      ${allCourtHistory.length > 30
+        ? `<button type="button" class="btn btn-secondary btn-sm btn-block mt-2" data-action="toggle-all-history">
+             ${state.showAllCourtHistory ? "Weniger anzeigen" : `Alle ${allCourtHistory.length} Einträge anzeigen`}
+           </button>`
+        : ""}
     </div>
   `;
 
@@ -2972,12 +3876,15 @@ function renderRulesTab() {
     const allPlayers = Object.entries(state.room.players || {})
       .map(([id, p]) => ({ id, ...p }))
       .filter((p) => !p.removed);
+    const removedPlayers = Object.entries(state.room.players || {})
+      .map(([id, p]) => ({ id, ...p }))
+      .filter((p) => p.removed);
 
     const playerManageRows = allPlayers.map((p) => `
       <div class="card" style="padding:11px;background:var(--bg-soft);">
         <div class="row-between">
           <div>
-            <strong>${escapeHtml(p.name)}</strong> ${p.id === state.room.meta.hostPlayerId ? `<span class="badge badge-gold">Host</span>` : ""}
+            <strong>${escapeHtml(p.name)}</strong> ${p.id === state.room.meta.hostPlayerId ? `<span class="badge badge-gold">Host</span>` : ""} ${p.isAdmin ? `<span class="badge badge-gold">Admin</span>` : ""}
             <div class="text-xs dim">${p.paused ? "Pausiert" : "Aktiv"}${p.isNonAlcoholic ? " · Alkoholfrei" : ""}${p.yellowCard ? " · 🟡 Gelb" : ""}</div>
           </div>
           ${p.id !== state.playerId
@@ -2987,6 +3894,10 @@ function renderRulesTab() {
             : `<span class="text-xs dim">Du</span>`}
         </div>
         <div class="row-wrap mt-2">
+          <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(p.id)}">Bereinigen</button>
+          ${state.isPinHost && p.id !== state.playerId
+            ? `<button type="button" class="btn btn-sm ${p.isAdmin ? "btn-danger" : "btn-gold"}" data-action="toggle-player-admin" data-player-id="${escapeHtml(p.id)}" data-grant="${p.isAdmin ? "0" : "1"}">${p.isAdmin ? "Admin nehmen" : "Admin geben"}</button>`
+            : ""}
           ${settings.dresscodeEnabled ? `
             <button type="button" class="btn btn-sm ${p.dresscodeBonus ? "btn-primary" : "btn-secondary"}" data-action="toggle-dresscode" data-player-id="${p.id}">
               Dresscode ${p.dresscodeBonus ? "✓ (−1)" : "−1"}
@@ -3060,6 +3971,28 @@ function renderRulesTab() {
 
         <div class="section-label mt-3 mb-2">Spieler verwalten &amp; Switch</div>
         <div class="stack-sm">${playerManageRows}</div>
+        ${!state.isPinHost
+          ? `<div class="text-xs dim mt-2">Du bist Co-Admin. Admin-Rechte vergeben oder entziehen kann nur der Haupt-Host (PIN).</div>`
+          : ""}
+        ${removedPlayers.length ? `
+          <div class="section-label mt-3 mb-2">Entfernte Spieler (${removedPlayers.length})</div>
+          <div class="stack-sm">
+            ${removedPlayers.map((p) => `
+              <div class="card" style="padding:11px;background:rgba(255,255,255,0.02);border-style:dashed;">
+                <div class="row-between">
+                  <div>
+                    <strong>${escapeHtml(p.name)}</strong> <span class="badge badge-red">Entfernt</span>
+                    <div class="text-xs dim">Alle Scores, Kronen &amp; Historie sind noch gespeichert.</div>
+                  </div>
+                </div>
+                <div class="row-wrap mt-2">
+                  <button type="button" class="btn btn-sm btn-primary" data-action="restore-player" data-player-id="${escapeHtml(p.id)}">Zurückholen</button>
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(p.id)}">Bereinigen</button>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
       </div>
     `;
   }
@@ -3093,6 +4026,26 @@ function renderRulesTab() {
 /* =========================================================
    GLOBAL EVENTS
 ========================================================= */
+function runMapLocate({ silent = false } = {}) {
+  if (state.isLocatingMap) return;
+  markAutoLocateAttempted();
+  state.isLocatingMap = true;
+  if (!silent && state.tab === "route" && state.room) renderRouteTab();
+  locateUserOnMap(
+    () => {
+      state.isLocatingMap = false;
+      state.mapSearchResults = [];
+      if (state.tab === "route" && state.room) renderRouteTab();
+      if (!silent) showToast("Standort gefunden", "success");
+    },
+    (err) => {
+      state.isLocatingMap = false;
+      if (state.tab === "route" && state.room) renderRouteTab();
+      if (!silent) showToast(err, "error");
+    }
+  );
+}
+
 function bindEvents() {
   $$("[data-auth-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -3137,6 +4090,47 @@ function bindEvents() {
     const el = e.target.closest("[data-action]");
     if (!el) return;
     const action = el.dataset.action;
+
+    if (action === "set-join-mode") {
+      state.joinMode = el.dataset.mode === "existing" ? "existing" : "new";
+      renderRejoinJoinUI();
+      return;
+    }
+    if (action === "load-rejoin-players") {
+      return loadRejoinCandidates($("#join-code")?.value || "");
+    }
+    if (action === "pick-rejoin-player") {
+      state.selectedRejoinPid = el.dataset.playerId;
+      renderRejoinJoinUI();
+      return;
+    }
+    if (action === "request-rejoin") {
+      el.disabled = true;
+      try {
+        await submitRejoinRequest();
+      } catch (error) {
+        console.error("Gerätewechsel-Anfrage konnte nicht verarbeitet werden:", error);
+        showToast("Anfrage konnte nicht gesendet werden.", "error");
+      } finally {
+        if (!loadPendingRejoin()) renderRejoinJoinUI();
+      }
+      return;
+    }
+    if (action === "cancel-rejoin") {
+      return cancelPendingRejoin();
+    }
+    if (action === "rejoin-decide") {
+      el.disabled = true;
+      try {
+        const decided = await decideRejoinRequest(el.dataset.reqId, el.dataset.approve === "1");
+        if (!decided) el.disabled = false;
+      } catch (error) {
+        console.error("Gerätewechsel-Anfrage konnte nicht verarbeitet werden:", error);
+        showToast("Anfrage konnte nicht verarbeitet werden.", "error");
+        el.disabled = false;
+      }
+      return;
+    }
 
     if (action === "open-petz") {
       try {
@@ -3189,6 +4183,11 @@ function bindEvents() {
       const roleUid = el.dataset.roleUid;
       const rolePath = el.dataset.rolePath;
       const holderId = el.dataset.holderId || "";
+      const currentHolder = state.room?.players?.[holderId];
+      const holderInactive = !currentHolder || currentHolder.removed || currentHolder.paused;
+      if (roleUid && !state.isHost && effectivePlayerId() !== holderId && !holderInactive) {
+        return showToast("Nur der aktuelle Rollenhalter oder Host darf übergeben.", "error");
+      }
       const availablePlayers = Object.fromEntries(
         Object.entries(state.room?.players || {}).filter(([, player]) => player && !player.removed && !player.paused)
       );
@@ -3260,16 +4259,39 @@ function bindEvents() {
     }
     if (action === "dismiss-court") {
       state.courtOpenManual = false;
-      const cid = state.room?.court?.activeCase?.caseId;
-      if (cid) state.dismissedCaseId = cid;
+      const activeCase = state.room?.court?.activeCase;
+      if (activeCase?.caseId) state.dismissedCaseId = activeCase.caseId;
       hideCourtOverlay();
+      if (activeCase && ["pending", "spinning"].includes(activeCase.status)) {
+        showToast("Läuft weiter — über „Petzen“ jederzeit öffnen.");
+      }
       return;
     }
-    if (action === "court-spin") return triggerCourtWheelSpin();
+    if (action === "court-spin") {
+      el.disabled = true;
+      try {
+        const started = await triggerCourtWheelSpin();
+        if (!started) el.disabled = false;
+      } catch (error) {
+        console.error("Glücksrad konnte nicht gestartet werden:", error);
+        showToast("Glücksrad konnte nicht gestartet werden. Bitte erneut versuchen.", "error");
+        el.disabled = false;
+      }
+      return;
+    }
     if (action === "court-direct") {
+      if (!state.isHost) return showToast("Direkt-Strafen darf nur der Host vergeben.", "error");
       const btnDef = DIRECT_PENALTIES.find((d) => d.id === el.dataset.directId);
       if (!btnDef) return;
-      await applyCourtOutcome({ expectedStatus: "pending", resolutionType: "direct", outcome: btnDef });
+      el.disabled = true;
+      try {
+        const applied = await applyCourtOutcome({ expectedStatus: "pending", resolutionType: "direct", outcome: btnDef });
+        if (!applied) el.disabled = false;
+      } catch (error) {
+        console.error("Direkt-Strafe konnte nicht gespeichert werden:", error);
+        showToast("Direkt-Strafe konnte nicht gespeichert werden. Bitte erneut versuchen.", "error");
+        el.disabled = false;
+      }
       return;
     }
     if (action === "court-cancel" && state.isHost) {
@@ -3288,7 +4310,9 @@ function bindEvents() {
     }
     if (action === "court-close-resolved") {
       state.courtOpenManual = false;
-      await fb.set(roomRef("court/activeCase"), null);
+      const cid = state.room?.court?.activeCase?.caseId;
+      if (cid) state.dismissedCaseId = cid;
+      if (state.isHost) await fb.set(roomRef("court/activeCase"), null);
       hideCourtOverlay();
       return;
     }
@@ -3301,6 +4325,11 @@ function bindEvents() {
       }
       return;
     }
+    if (action === "toggle-all-history") {
+      state.showAllCourtHistory = !state.showAllCourtHistory;
+      renderRulesTab();
+      return;
+    }
 
     // Hybrid-Karte & Pinning
     if (action === "set-map-mode") {
@@ -3308,6 +4337,10 @@ function bindEvents() {
       try { localStorage.setItem(LS_MAP_MODE, state.mapMode); } catch {}
       state.pinMode = null;
       renderRouteTab();
+      const hasAnyPin = getSortedHoles(state.room).some((h) => typeof h.lat === "number" && typeof h.lng === "number");
+      if (state.mapMode === "street" && !hasAnyPin && !getLastKnownLocation() && !hasAttemptedAutoLocate()) {
+        runMapLocate({ silent: true });
+      }
       return;
     }
     if (action === "select-map-hole") {
@@ -3315,6 +4348,17 @@ function bindEvents() {
       state.expandedHoleId = hid;
       renderRouteTab();
       document.getElementById(`hole-card-${hid}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    if (action === "map-pick-search") {
+      const hit = state.mapSearchResults[Number(el.dataset.idx)];
+      if (!hit) return;
+      const focused = focusMapCoords(hit.lat, hit.lng, 16);
+      state.mapSearchResults = [];
+      state.mapSearchQuery = hit.label;
+      renderRouteTab();
+      if (!focused) return showToast("Kartenposition konnte nicht geöffnet werden.", "error");
+      showToast(`Karte zentriert: ${hit.label}`, "success");
       return;
     }
     if (action === "start-pin-new" && state.isHost) {
@@ -3339,10 +4383,7 @@ function bindEvents() {
       return;
     }
     if (action === "map-locate") {
-      locateUserOnMap(
-        () => showToast("Standort gefunden", "success"),
-        (err) => showToast(err, "error")
-      );
+      runMapLocate({ silent: false });
       return;
     }
     if (action === "map-fit") {
@@ -3402,9 +4443,19 @@ function bindEvents() {
 
     // FIFO-Regelboard
     if (action === "draw-fifo-rule") {
+      const chooser = getLatestRuleChooserId();
+      if (el.dataset.holeId && !state.isHost && effectivePlayerId() !== chooser) {
+        return showToast("Nur Loch-Boss oder Host darf eine Regel ziehen.", "error");
+      }
+      if (!el.dataset.holeId && !state.isHost) {
+        return showToast("Nur der Host darf hier ziehen.", "error");
+      }
       return activateFifoRule({ manualRuleId: null, holeId: el.dataset.holeId || null });
     }
     if (action === "skip-fifo-step") {
+      if (!state.isHost && effectivePlayerId() !== getLatestRuleChooserId()) {
+        return showToast("Nur Loch-Boss oder Host darf überspringen.", "error");
+      }
       return skipHoleRuleStep(el.dataset.holeId);
     }
     if (action === "fifo-activate-manual" && state.isHost) {
@@ -3418,7 +4469,16 @@ function bindEvents() {
       renderRulesTab();
       return;
     }
-    if (action === "thumb-rotate") return rotateThumbMaster(el.dataset.uid);
+    if (action === "thumb-rotate") {
+      const rule = getActiveFifoList().find((item) => item.uid === el.dataset.uid);
+      if (!rule) return;
+      const holder = rule.thumbMasterId ? state.room.players?.[rule.thumbMasterId] : null;
+      const inactive = !holder || holder.removed || holder.paused;
+      if (!state.isHost && effectivePlayerId() !== rule.thumbMasterId && !inactive) {
+        return showToast("Nur der aktuelle Daumen-Master oder Host darf weitergeben.", "error");
+      }
+      return rotateThumbMaster(el.dataset.uid);
+    }
     if (action === "buddies-reroll" && state.isHost) return rerollBuddyPairs(el.dataset.uid);
     if (action === "tabu-reroll" && (state.isHost || effectivePlayerId() === getLatestRuleChooserId())) {
       return rerollTabuWords(el.dataset.uid);
@@ -3429,6 +4489,31 @@ function bindEvents() {
     }
 
     // Admin Spieler-Verwaltung & Switch
+    if (action === "toggle-player-admin") {
+      if (!state.isPinHost) {
+        return showToast("Nur der Haupt-Host (PIN) darf Admin-Rechte verwalten.", "error");
+      }
+      return setPlayerAdmin(el.dataset.playerId, el.dataset.grant === "1");
+    }
+    if (action === "open-player-cleanup" && state.isHost) {
+      return openPlayerCleanupModal(el.dataset.playerId);
+    }
+    if (action === "restore-player" && state.isHost) {
+      const pid = el.dataset.playerId;
+      const p = state.room.players?.[pid];
+      if (!p) return;
+      const ok = await confirmAction({
+        title: `${p.name} zurückholen?`,
+        message: `Alle bisherigen Scores, Kronen, Boni und Gerichts-Einträge von „${p.name}“ zählen sofort wieder mit.`,
+        confirmText: "Zurückholen",
+        cancelText: "Abbrechen"
+      });
+      if (!ok) return;
+      await fb.update(roomRef(`players/${pid}`), { removed: false, paused: false });
+      await addFeed("admin", `${p.name} wurde vom Host zurückgeholt.`, true, { playerId: pid });
+      showToast(`${p.name} ist wieder dabei`, "success");
+      return;
+    }
     if (action === "switch-player" && state.isHost) {
       const targetId = el.dataset.playerId;
       state.actingPlayerId = state.actingPlayerId === targetId ? null : targetId;
@@ -3471,7 +4556,7 @@ function bindEvents() {
       });
       if (!confirmed) return;
       if (state.actingPlayerId === pid) state.actingPlayerId = null;
-      await fb.update(roomRef(`players/${pid}`), { removed: true, paused: true });
+      await fb.update(roomRef(`players/${pid}`), { removed: true, paused: true, isAdmin: false });
       await addFeed("admin", `${p.name} wurde vom Host entfernt.`, true);
       return;
     }
@@ -3535,6 +4620,7 @@ function bindEvents() {
 ========================================================= */
 async function boot() {
   bindEvents();
+  renderRejoinJoinUI();
   $("#create-code").value = generateRoomCode();
 
   try {
@@ -3562,7 +4648,8 @@ async function boot() {
       if (pSnap.exists()) {
         saveSession(urlRoom, urlPlayer);
         state.playerId = urlPlayer;
-        state.isHost = isLocalHostFor(urlRoom);
+        state.isPinHost = isLocalHostFor(urlRoom);
+        syncHostStatus({ announce: false });
         window.history.replaceState({}, "", window.location.pathname);
         subscribeRoom(urlRoom);
         showToast("Profil per Backup-Link wiederhergestellt", "success");
@@ -3576,8 +4663,17 @@ async function boot() {
   const session = readJson(LS_SESSION, null);
   if (session?.roomCode && session?.playerId) {
     state.playerId = session.playerId;
-    state.isHost = isLocalHostFor(session.roomCode);
+    state.isPinHost = isLocalHostFor(session.roomCode);
+    syncHostStatus({ announce: false });
     subscribeRoom(session.roomCode);
+    return;
+  }
+
+  const pending = loadPendingRejoin();
+  if (!state.roomCode && pending) {
+    state.joinMode = "existing";
+    renderRejoinJoinUI();
+    watchPendingRejoin(pending);
   }
 }
 

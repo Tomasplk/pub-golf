@@ -11,7 +11,7 @@
   <title>Pub Golf Turnier</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="./style.css?v=20261222b" />
+  <link rel="stylesheet" href="./style.css?v=20261222e" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -56,18 +56,38 @@
             <label for="join-code">Raum-Code</label>
             <input id="join-code" class="input input-code" type="text" placeholder="z. B. PG-7K4M9" maxlength="16" autocapitalize="characters" spellcheck="false" required />
           </div>
-          <div class="field">
-            <label for="join-name">Dein Name</label>
-            <input id="join-name" class="input" type="text" placeholder="Wie heißt du?" maxlength="20" required />
+          <div class="join-mode-switch" role="tablist" aria-label="Beitrittsart">
+            <button type="button" class="join-mode-btn is-active" data-action="set-join-mode" data-mode="new" role="tab" aria-selected="true">Neu beitreten</button>
+            <button type="button" class="join-mode-btn" data-action="set-join-mode" data-mode="existing" role="tab" aria-selected="false">Bestehender Spieler</button>
           </div>
-          <label class="checkbox-row">
-            <input id="join-non-alcoholic" type="checkbox" />
-            <span>
-              <strong>Alkoholfrei</strong>
-              <small>Zeigt ein kleines Icon im Profil &amp; schützt bei Karten-Effekten</small>
-            </span>
-          </label>
-          <button type="submit" class="btn btn-primary btn-block mt-1">Turnier beitreten</button>
+
+          <div id="join-new-player-panel" class="stack-sm">
+            <div class="field">
+              <label for="join-name">Dein Name</label>
+              <input id="join-name" class="input" type="text" placeholder="Wie heißt du?" maxlength="20" required />
+            </div>
+            <label class="checkbox-row">
+              <input id="join-non-alcoholic" type="checkbox" />
+              <span>
+                <strong>Alkoholfrei</strong>
+                <small>Zeigt ein kleines Icon im Profil &amp; schützt bei Karten-Effekten</small>
+              </span>
+            </label>
+            <button type="submit" class="btn btn-primary btn-block mt-1">Turnier beitreten</button>
+          </div>
+
+          <div id="join-existing-panel" class="hidden stack-sm">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="load-rejoin-players">Spieler für Raumcode laden</button>
+            <div id="rejoin-player-list" class="stack-sm"></div>
+            <input id="rejoin-note" class="input" type="text" maxlength="40" placeholder="Optional: kurze Notiz (z. B. neues Handy)" />
+            <button type="button" class="btn btn-gold btn-block" data-action="request-rejoin" disabled>Als Spieler anfragen</button>
+          </div>
+
+          <div id="rejoin-waiting-panel" class="hidden rejoin-waiting-box">
+            <div class="text-sm"><strong id="rejoin-waiting-text">Warte auf Admin-Freigabe…</strong></div>
+            <div class="text-xs muted">Sobald ein Admin annimmt, bist du automatisch drin.</div>
+            <button type="button" class="btn btn-secondary btn-sm mt-2" data-action="cancel-rejoin">Anfrage abbrechen</button>
+          </div>
         </form>
 
         <!-- Raum erstellen -->
@@ -140,6 +160,15 @@
             <path d="M12 8h.01" />
           </svg>
         </button>
+        <button type="button" id="btn-fix-penalty" class="btn-fix-header hidden" data-action="open-fixed-penalty" title="Fix-Strafe buchen (Admin)" aria-label="Fix-Strafe buchen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+            <rect x="9" y="3" width="6" height="4" rx="1" />
+            <line x1="9" y1="12" x2="15" y2="12" />
+            <line x1="9" y1="16" x2="13" y2="16" />
+          </svg>
+          <span>Fix</span>
+        </button>
         <button type="button" id="btn-petz" class="btn-petz" data-action="open-petz" aria-label="Petzen">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
@@ -150,6 +179,8 @@
         </button>
       </div>
     </header>
+
+    <div id="rejoin-admin-banner" class="hidden"></div>
 
     <!-- Banner für aktiven Admin Spieler-Switch -->
     <div id="host-switch-banner" class="host-switch-banner hidden">
@@ -211,7 +242,7 @@
 
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="./config.js?v=20261222b"></script>
-  <script type="module" src="./app.js?v=20261222b"></script>
+  <script src="./config.js?v=20261222e"></script>
+  <script type="module" src="./app.js?v=20261222e"></script>
 </body>
 </html>

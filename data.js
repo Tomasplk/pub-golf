@@ -97,12 +97,12 @@ export const BASIC_RULES = [
   {
     nr: 2,
     title: "Deckel & Aufgeben (Skip)",
-    text: "Maximaler Trink-Score ist der Deckel. Aufgeben (Skip) ersetzt den Loch-Score fix durch Deckel + 3 (Admin darf bei Übelkeit kulant auf Deckel setzen)."
+    text: "Maximaler Trink-Score ist der Deckel. Aufgeben (Skip) ersetzt den Loch-Score fix durch Deckel + 3. Bei mündlicher Entscheidung darf der Admin einen separaten Kulanz-Skip (Deckel) vergeben."
   },
   {
     nr: 3,
     title: "Verschütten (Admin-Menü, kein Rad)",
-    text: "Mini-Spritzer: 0 · Pfütze / kleiner Rest: +1 · halbes Glas: +2 · volles Glas (versehentlich): Deckel (Loch beendet) · absichtlich: Deckel + 3."
+    text: "Mini-Spritzer: 0 · Pfütze / kleiner Rest: +1 · halbes Glas: +2 · volles Glas verschüttet: Deckel + 3 (Loch beendet; optional mündlich Kulanz-Skip = Deckel) · absichtlich: Deckel + 3."
   },
   {
     nr: 4,
@@ -819,6 +819,9 @@ export function computePlayerScoreBreakdown(room, playerId) {
       } else if (entry.fullSpill) {
         preloadApplied = 0;
         detail = `Volles Glas verschüttet (${formatScore(points)})`;
+      } else if (entry.kulanzSkip) {
+        preloadApplied = 0;
+        detail = `Kulanz-Skip (${formatScore(points)})`;
       } else if (entry.skipped) {
         preloadApplied = 0;
         detail = `Skip (${formatScore(points)})`;
@@ -953,7 +956,7 @@ export function computeStandings(room) {
           lockedCount += 1;
           const scoreItem = breakdown.holeItems.find((item) => item.holeId === h.id);
           const preloadApplied = scoreItem?.preloadApplied ?? sc.preloadApplied;
-          if (!sc.skipped && !sc.fullSpill && !sc.deliberateSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(preloadApplied) || 0) === 0) {
+          if (!sc.skipped && !sc.kulanzSkip && !sc.fullSpill && !sc.deliberateSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(preloadApplied) || 0) === 0) {
             holeInOnes += 1;
           }
         }
