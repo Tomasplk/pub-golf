@@ -656,6 +656,46 @@ export function computeShiftedBuckets(player) {
   };
 }
 
+export function updateWheelHandicapBuckets(player, historyId, { remove = false, preferredBucket = null } = {}) {
+  const bucketNames = ["activeThisHole", "pendingNextHole", "pendingAfterNext"];
+  const nextPlayer = { ...player };
+  for (const name of bucketNames) {
+    nextPlayer[name] = {
+      ...(player?.[name] || {}),
+      wheelHandicapHistoryIds: [...(player?.[name]?.wheelHandicapHistoryIds || [])]
+    };
+  }
+
+  if (remove) {
+    const targetBucket = bucketNames.find((name) =>
+      nextPlayer[name].wheelHandicapHistoryIds.includes(historyId)
+    ) || null;
+    if (!targetBucket) return { player: nextPlayer, targetBucket: null, changed: false };
+    const bucket = nextPlayer[targetBucket];
+    bucket.wheelHandicap = Math.max(0, (Number(bucket.wheelHandicap) || 0) - 1);
+    bucket.wheelHandicapHistoryIds = bucket.wheelHandicapHistoryIds.filter((id) => id !== historyId);
+    return { player: nextPlayer, targetBucket, changed: true };
+  }
+
+  const existingBucket = bucketNames.find((name) =>
+    nextPlayer[name].wheelHandicapHistoryIds.includes(historyId)
+  );
+  if (existingBucket) return { player: nextPlayer, targetBucket: existingBucket, changed: false };
+
+  const available = (name) => (Number(nextPlayer[name].wheelHandicap) || 0) < 1;
+  const targetBucket = preferredBucket &&
+    ["pendingNextHole", "pendingAfterNext"].includes(preferredBucket) &&
+    available(preferredBucket)
+    ? preferredBucket
+    : ["pendingNextHole", "pendingAfterNext"].find(available) || null;
+  if (!targetBucket) return { player: nextPlayer, targetBucket: null, changed: false };
+
+  const bucket = nextPlayer[targetBucket];
+  bucket.wheelHandicap = (Number(bucket.wheelHandicap) || 0) + 1;
+  bucket.wheelHandicapHistoryIds = [...bucket.wheelHandicapHistoryIds, historyId];
+  return { player: nextPlayer, targetBucket, changed: true };
+}
+
 /**
  * Erzeugt Zufallspaare für „Trink-Buddies“ (bei ungerader Zahl ein Trio).
  */

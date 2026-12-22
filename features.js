@@ -17,7 +17,7 @@ import {
   getCurrentRuleHoleId,
   countPlayerRuleViolationsAtHole,
   escapeHtml
-} from "./data.js?v=20261222i";
+} from "./data.js?v=20261222j";
 
 let activeConfirmResolve = null;
 
@@ -213,6 +213,8 @@ export function openReportViolationModal({
   getRoomPlayersArray,
   openModal,
   closeModal,
+  showToast,
+  runSafeAction,
   hasActiveYellowCard,
   bookCourtHistoryEntry,
   triggerWheelCourtCase
@@ -222,6 +224,7 @@ export function openReportViolationModal({
     typeof getRoomPlayersArray !== "function" ||
     typeof openModal !== "function" ||
     typeof closeModal !== "function" ||
+    typeof runSafeAction !== "function" ||
     typeof hasActiveYellowCard !== "function" ||
     typeof bookCourtHistoryEntry !== "function" ||
     typeof triggerWheelCourtCase !== "function"
@@ -366,8 +369,7 @@ export function openReportViolationModal({
       return;
     }
 
-    submitBtn.disabled = true;
-    try {
+    const savePromise = runSafeAction(submitBtn, async () => {
       const saved = sel.yellowActive
         ? await bookCourtHistoryEntry({
             playerId: sel.target.id,
@@ -388,13 +390,13 @@ export function openReportViolationModal({
             ruleKey: sel.effectiveRuleKey,
             holeId: submitHoleId
           });
-      if (saved) closeModal();
-      else submitBtn.disabled = false;
-    } catch (error) {
-      console.error("Verstoß konnte nicht gespeichert werden:", error);
-      showToast("Verstoß konnte nicht gespeichert werden. Bitte erneut versuchen.", "error");
-      submitBtn.disabled = false;
-    }
+      return saved;
+    }, "Verstoß konnte nicht gespeichert werden. Bitte erneut versuchen.",
+    (error) => showToast?.(error?.message || "Verstoß konnte nicht gespeichert werden.", "error"));
+    if (state.online === false) {
+      closeModal();
+      void savePromise;
+    } else if (await savePromise) closeModal();
   });
 }
 
@@ -403,12 +405,15 @@ export function openFixedPenaltyModal({
   getRoomPlayersArray,
   openModal,
   closeModal,
+  showToast,
+  runSafeAction,
   bookCourtHistoryEntry
 } = {}) {
   if (
     typeof getRoomPlayersArray !== "function" ||
     typeof openModal !== "function" ||
     typeof closeModal !== "function" ||
+    typeof runSafeAction !== "function" ||
     typeof bookCourtHistoryEntry !== "function"
   ) {
     throw new TypeError("openFixedPenaltyModal benötigt die App-Abhängigkeiten.");
@@ -466,9 +471,7 @@ export function openFixedPenaltyModal({
 
     const submitHoleId = state?.room ? getCurrentRuleHoleId(state.room) : "pre_game";
     const submitBtn = document.getElementById("fixed-submit-btn");
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-      const saved = await bookCourtHistoryEntry({
+    const savePromise = runSafeAction(submitBtn, () => bookCourtHistoryEntry({
         playerId: target.id,
         playerName: target.name,
         reason: penalty.label,
@@ -477,14 +480,12 @@ export function openFixedPenaltyModal({
         handicap: penalty.handicap || 0,
         ruleKey: `fixed:${penalty.id}`,
         holeId: submitHoleId
-      });
-      if (saved) closeModal();
-      else if (submitBtn) submitBtn.disabled = false;
-    } catch (error) {
-      console.error("Fix-Strafe konnte nicht gespeichert werden:", error);
-      showToast("Fix-Strafe konnte nicht gespeichert werden. Bitte erneut versuchen.", "error");
-      if (submitBtn) submitBtn.disabled = false;
-    }
+      }), "Fix-Strafe konnte nicht gespeichert werden. Bitte erneut versuchen.",
+      (error) => showToast?.(error?.message || "Fix-Strafe konnte nicht gespeichert werden.", "error"));
+    if (state?.online === false) {
+      closeModal();
+      void savePromise;
+    } else if (await savePromise) closeModal();
   });
 }
 
@@ -849,6 +850,8 @@ let leafletContainer = null;
 let markersLayer = null;
 let playersLayer = null;
 const playerMarkers = new Map();
+const holeMarkers = new Map();
+let routePolyline = null;
 let gpsMarker = null;
 let currentPinHandler = null;
 let hasAutoFitted = false;
@@ -904,6 +907,8 @@ export function resetLeafletSession() {
   markersLayer = null;
   playersLayer = null;
   playerMarkers.clear();
+  holeMarkers.clear();
+  routePolyline = null;
   gpsMarker = null;
   currentPinHandler = null;
   hasAutoFitted = false;
@@ -991,11 +996,12 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
   }
 
   // Marker-Layer aktualisieren (ohne Karte neu aufzubauen)
-  markersLayer.clearLayers();
   const coords = [];
+  const desiredHoleMarkers = new Set();
 
   holes.forEach((h) => {
     if (!Number.isFinite(h.lat) || !Number.isFinite(h.lng)) return;
+    desiredHoleMarkers.add(h.id);
     coords.push([h.lat, h.lng]);
     const status = h.evaluated ? "done" : h.id === expandedHoleId ? "active" : "upcoming";
     const icon = createGolfMapIcon(
@@ -1004,21 +1010,50 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
       status,
       Boolean(myPid && h.checkIns?.[myPid])
     );
-    const m = L.marker([h.lat, h.lng], { icon });
-    m.bindTooltip(`Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}`, { direction: "top", offset: [0, -14] });
-    m.on("click", () => {
-      if (typeof onHoleClick === "function") onHoleClick(h.id);
-    });
-    m.addTo(markersLayer);
+    let record = holeMarkers.get(h.id);
+    const tooltip = `Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}`;
+    const iconSignature = `${icon.options.html}|${icon.options.iconSize.join(",")}`;
+    if (!record) {
+      const marker = L.marker([h.lat, h.lng], { icon }).addTo(markersLayer);
+      marker.bindTooltip(tooltip, { direction: "top", offset: [0, -14] });
+      marker.on("click", () => {
+        if (typeof onHoleClick === "function") onHoleClick(h.id);
+      });
+      holeMarkers.set(h.id, { marker, iconSignature, tooltip });
+    } else {
+      const marker = record.marker;
+      marker.setLatLng([h.lat, h.lng]);
+      if (record.iconSignature !== iconSignature) {
+        marker.setIcon(icon);
+        record.iconSignature = iconSignature;
+      }
+      if (record.tooltip !== tooltip) {
+        marker.setTooltipContent(tooltip);
+        record.tooltip = tooltip;
+      }
+    }
   });
 
+  for (const [id, record] of holeMarkers) {
+    if (desiredHoleMarkers.has(id)) continue;
+    markersLayer.removeLayer(record.marker);
+    holeMarkers.delete(id);
+  }
+
   if (coords.length >= 2) {
-    L.polyline(coords, {
-      color: "#d4af37",
-      weight: 3,
-      opacity: 0.78,
-      dashArray: "7 8"
-    }).addTo(markersLayer);
+    if (!routePolyline) {
+      routePolyline = L.polyline(coords, {
+        color: "#d4af37",
+        weight: 3,
+        opacity: 0.78,
+        dashArray: "7 8"
+      }).addTo(markersLayer);
+    } else {
+      routePolyline.setLatLngs(coords);
+    }
+  } else if (routePolyline) {
+    markersLayer.removeLayer(routePolyline);
+    routePolyline = null;
   }
 
   // Spieler-Positionen auf OSM-Karte zeichnen

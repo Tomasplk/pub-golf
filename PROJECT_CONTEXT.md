@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 bereinigt (`?v=20261222e`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
+> Stand: Etappe 2 bereinigt (`?v=20261222j`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
 
 ## 1. Projektüberblick & Tech-Stack
 

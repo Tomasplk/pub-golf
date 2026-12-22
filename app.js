@@ -32,6 +32,7 @@ import {
   getPendingHandicap,
   getAfterNextHandicap,
   computeShiftedBuckets,
+  updateWheelHandicapBuckets,
   buildBuddyPairs,
   normalizeRoomCode,
   formatScore,
@@ -43,7 +44,7 @@ import {
   countPlayerRuleViolationsAtHole,
   computeStandings,
   computePlayerScoreBreakdown
-} from "./data.js?v=20261222i";
+} from "./data.js?v=20261222j";
 
 import {
   renderStepBar,
@@ -75,7 +76,7 @@ import {
   openPlayerPickerModal,
   openReportViolationModal,
   openFixedPenaltyModal
-} from "./features.js?v=20261222i";
+} from "./features.js?v=20261222j";
 
 /* =========================================================
    LOCAL STORAGE KEYS
@@ -167,8 +168,8 @@ function writeJson(key, value) {
   } catch {}
 }
 
-function saveSession(roomCode, playerId) {
-  writeJson(LS_SESSION, { roomCode, playerId });
+function saveSession(roomCode, playerId, backupLinkSession = false) {
+  writeJson(LS_SESSION, { roomCode, playerId, backupLinkSession: Boolean(backupLinkSession) });
 }
 
 function clearSession() {
@@ -348,29 +349,37 @@ function showToast(msg, kind = "") {
   setTimeout(() => el.remove(), 2900);
 }
 
-async function runSafeAction(btn, fn, fallbackMsg = "Änderung konnte nicht gespeichert werden.") {
+async function runSafeAction(btn, fn, fallbackMsg = "Änderung konnte nicht gespeichert werden.", onError = null) {
   if (btn?.dataset.safeActionPending === "true") return false;
+  const wasDisabled = Boolean(btn?.disabled);
   if (btn) {
     btn.dataset.safeActionPending = "true";
     btn.disabled = true;
   }
 
   const timeoutId = setTimeout(() => {
-    showToast("Wird gesendet, sobald Netz da ist");
+    showToast(!state.online
+      ? "Wird gesendet, sobald Netz da ist"
+      : "Die Änderung dauert länger als erwartet…");
   }, 8000);
 
   try {
     const result = await fn();
     return result !== false;
   } catch (error) {
+    if (btn) {
+      delete btn.dataset.safeActionPending;
+      btn.disabled = wasDisabled;
+    }
     console.error(fallbackMsg, error);
-    showToast(error?.message || fallbackMsg, "error");
+    if (typeof onError === "function") onError(error);
+    else showToast(error?.message || fallbackMsg, "error");
     return false;
   } finally {
     clearTimeout(timeoutId);
     if (btn) {
       delete btn.dataset.safeActionPending;
-      btn.disabled = false;
+      btn.disabled = wasDisabled;
     }
   }
 }
@@ -425,6 +434,7 @@ function getCourtModalDependencies() {
     openModal,
     closeModal,
     showToast,
+    runSafeAction,
     hasActiveYellowCard: (playerId) => Boolean(state.room?.players?.[playerId]?.yellowCard),
     bookCourtHistoryEntry,
     triggerWheelCourtCase: ({ targetId, reason, kind, ruleKey = null, holeId = null }) => {
@@ -526,7 +536,7 @@ async function addFeed(type, text, explicitByHost = false, meta = {}) {
   if (!state.roomCode || !fb) return;
   const byHost = explicitByHost || isSwitched();
   let finalText = text;
-  if (byHost && isSwitched() && !text.startsWith("Host hat für")) {
+  if (byHost && isSwitched() && !explicitByHost && !text.startsWith("Host hat für")) {
     const hostName = state.room?.players?.[state.playerId]?.name || "Host";
     const actingName = getEffectivePlayer()?.name || "Spieler";
     finalText = `${hostName} hat für ${actingName} gehandelt: ${text}`;
@@ -538,6 +548,15 @@ async function addFeed(type, text, explicitByHost = false, meta = {}) {
     byHost: Boolean(byHost),
     playerId: meta.playerId ?? state.playerId ?? null
   });
+}
+
+async function addFeedAfterCommit(type, text, explicitByHost = false, meta = {}) {
+  try {
+    await addFeed(type, text, explicitByHost, meta);
+  } catch (error) {
+    console.error("Änderung wurde gespeichert, aber der Live-Feed konnte nicht aktualisiert werden:", error);
+    showToast("Änderung gespeichert; Live-Feed konnte nicht aktualisiert werden.", "error");
+  }
 }
 
 function syncHostStatus({ announce = true } = {}) {
@@ -768,7 +787,7 @@ function subscribeRoom(roomCode) {
       }
 
       if (!initialSnapshotSettled) {
-        saveSession(roomCode, state.playerId);
+        saveSession(roomCode, state.playerId, state.backupLinkSession);
         initialSnapshotSettled = true;
         resolveInitialSnapshot(true);
       }
@@ -814,6 +833,10 @@ function showAppScreen() {
 function logoutLocal() {
   closeConfirmOverlay(false);
   stopRejoinWatcher();
+  if (offlineBannerTimer) {
+    clearTimeout(offlineBannerTimer);
+    offlineBannerTimer = null;
+  }
   resetLeafletSession();
   if (roomUnsub) {
     roomUnsub();
@@ -870,7 +893,7 @@ function setAuthError(msg = "") {
 }
 
 async function clearPendingRejoinForManualEntry() {
-  const pending = loadPendingRejoin() || activePendingRejoin;
+  const pending = activePendingRejoin || loadPendingRejoin();
   stopRejoinWatcher();
   if (pending?.code && pending.reqId) {
     try {
@@ -1021,6 +1044,7 @@ async function handleHostPinLogin(e) {
     const meta = snap.val();
     if (String(meta.adminPin) !== pin) return setAuthError("Falsche Admin-PIN.");
 
+    await clearPendingRejoinForManualEntry();
     const hostId = meta.hostPlayerId;
     const hostPlayerSnap = await fb.get(fb.ref(fb.db, `rooms/${roomCode}/players/${hostId}`));
     if (!hostPlayerSnap.exists()) return setAuthError("Das Host-Spielerprofil wurde nicht gefunden.");
@@ -1082,7 +1106,11 @@ async function loadRejoinCandidates(rawCode) {
   }
 }
 
-async function redirectBackupLinkToRejoin(roomCode, playerId) {
+async function redirectBackupLinkToRejoin(
+  roomCode,
+  playerId,
+  message = "Backup-Link ungültig oder ohne Token. Bitte Gerätewechsel für deinen Spieler anfragen."
+) {
   state.joinMode = "existing";
   state.rejoinCandidates = [];
   state.rejoinCodeChecked = null;
@@ -1102,7 +1130,7 @@ async function redirectBackupLinkToRejoin(roomCode, playerId) {
   const noteInput = $("#rejoin-note");
   if (noteInput) noteInput.value = "Backup-Link";
   renderRejoinJoinUI();
-  showToast("Backup-Link ungültig oder ohne Token. Bitte Gerätewechsel für deinen Spieler anfragen.", "error");
+  showToast(message, "error");
 }
 
 function renderRejoinJoinUI() {
@@ -1263,7 +1291,12 @@ function watchPendingRejoin(pending) {
         await completeRejoinSession(pending.code, request.targetPid);
         stopRejoinWatcher();
         savePendingRejoin(null);
-        await fb.set(reqRef, null);
+        try {
+          await fb.set(reqRef, null);
+        } catch (error) {
+          console.error("Erfolgreicher Gerätewechsel-Request konnte nicht entfernt werden:", error);
+          showToast("Gerätewechsel erfolgreich; Anfrage konnte nicht aus dem Raum entfernt werden.", "error");
+        }
         $("#rejoin-waiting-panel")?.classList.add("hidden");
         showToast(`Wieder verbunden als ${request.targetName}!`, "success");
       } catch (error) {
@@ -1290,7 +1323,7 @@ async function completeRejoinSession(roomCode, playerId) {
 }
 
 async function cancelPendingRejoin() {
-  const pending = loadPendingRejoin();
+  const pending = activePendingRejoin || loadPendingRejoin();
   stopRejoinWatcher();
 
   if (pending?.code && pending?.reqId) {
@@ -1357,9 +1390,12 @@ async function decideRejoinRequest(reqId, approve) {
   const request = state.room?.rejoinRequests?.[reqId];
   if (!request || request.status !== "pending") return false;
 
-  const target = state.room?.players?.[request.targetPid];
+  const roomSnap = await fb.get(roomRef());
+  const latestRoom = roomSnap.val();
+  const latestRequest = latestRoom?.rejoinRequests?.[reqId];
+  const target = latestRoom?.players?.[request.targetPid];
+  if (!latestRequest || latestRequest.status !== "pending") return false;
   if (!target || target.removed) {
-    if (!state.isHost) return false;
     await fb.set(roomRef(`rejoinRequests/${reqId}`), null);
     showToast("Spieler existiert nicht mehr oder wurde entfernt.", "error");
     return true;
@@ -1370,15 +1406,23 @@ async function decideRejoinRequest(reqId, approve) {
     return false;
   }
 
-  const approverName = state.room?.players?.[state.playerId]?.name || "Host";
+  const approverName = latestRoom?.players?.[state.playerId]?.name || "Host";
   if (!state.isHost) return false;
-  const updates = {
-    [`rejoinRequests/${reqId}/status`]: approve ? "approved" : "rejected",
-    [`rejoinRequests/${reqId}/decidedAt`]: Date.now(),
-    [`rejoinRequests/${reqId}/decidedBy`]: approverName
-  };
-  if (approve) updates[`players/${request.targetPid}/activeDeviceToken`] = request.deviceToken;
-  await fb.update(roomRef(), updates);
+  let decisionApplied = false;
+  const decisionTx = await fb.runTransaction(roomRef(), (curr) => {
+    if (!curr) return curr;
+    const currentRequest = curr?.rejoinRequests?.[reqId];
+    const currentTarget = curr?.players?.[request.targetPid];
+    if (!currentRequest || currentRequest.status !== "pending" ||
+        !currentTarget || currentTarget.removed) return;
+    currentRequest.status = approve ? "approved" : "rejected";
+    currentRequest.decidedAt = Date.now();
+    currentRequest.decidedBy = approverName;
+    if (approve) currentTarget.activeDeviceToken = currentRequest.deviceToken;
+    decisionApplied = true;
+    return curr;
+  });
+  if (!decisionTx.committed || !decisionApplied) return false;
 
   await addFeed(
     "admin",
@@ -1584,11 +1628,6 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
   const p = getEffectivePlayer();
   if (!h || !p) return false;
 
-  if (h.scores?.[pid]?.locked) {
-    showToast("Dieses Loch ist bereits gesperrt.", "error");
-    return false;
-  }
-
   const preload = getHolePreload(p);
   const hasGegenwind = Boolean((p.activeThisHole?.curses || []).includes("gegenwind"));
   const finalSips = skipped ? 0 : Math.max(1, Number(actualSips) || 1);
@@ -1603,11 +1642,13 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
         hasGegenwind
       });
 
-  await fb.set(roomRef(`holes/${holeId}/scores/${pid}`), {
+  const activeHandicapIds = [...(p.activeThisHole?.wheelHandicapHistoryIds || [])];
+  const scoreData = {
     actualSips: finalSips,
     preloadApplied: skipped ? 0 : preload,
     originalPreload: preload,
-    wheelHandicapHistoryIds: skipped ? [] : [...(p.activeThisHole?.wheelHandicapHistoryIds || [])],
+    wheelHandicapHistoryIds: skipped ? [] : activeHandicapIds,
+    forfeitedHandicapIds: skipped ? activeHandicapIds : [],
     hasGegenwind,
     skipped: Boolean(skipped),
     kulanzSkip: false,
@@ -1617,13 +1658,21 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
     effectiveScore,
     crown: false,
     lockedAt: Date.now()
+  };
+  const scoreTx = await fb.runTransaction(roomRef(`holes/${holeId}/scores/${pid}`), (current) => {
+    if (current?.locked === true) return;
+    return scoreData;
   });
+  if (!scoreTx.committed) {
+    showToast("Dieses Loch ist bereits gesperrt.", "error");
+    return false;
+  }
 
   setDraftSips(holeId, null, pid);
   const summary = skipped
     ? `Skip (${formatScore(effectiveScore)})`
     : `${finalSips} Schluck${finalSips === 1 ? "" : "e"} (${formatScore(effectiveScore)})`;
-  await addFeed("score", `${p.name} · Loch ${h.order}: ${summary}`);
+  await addFeedAfterCommit("score", `${p.name} · Loch ${h.order}: ${summary}`);
   triggerFeedback("green");
   showToast(`Loch ${h.order} gespeichert`, "success");
 
@@ -1653,52 +1702,68 @@ async function evaluateHoleIfReady(holeId, force = false) {
     }
   }
 
-  const latestSnap = await fb.get(roomRef());
-  const latest = latestSnap.val();
-  const h = latest?.holes?.[holeId];
-  if (!h || h.evaluated) return;
-
-  const activePlayers = Object.entries(latest.players || {})
-    .filter(([, p]) => !p.removed && !p.paused)
-    .map(([id, p]) => ({ id, ...p }));
-  if (activePlayers.length === 0) return;
-
-  const allLocked = activePlayers.every((p) => h.scores?.[p.id]?.locked === true);
-  if (!force && !allLocked) return;
-
-  const txRes = await fb.runTransaction(roomRef(`holes/${holeId}`), (curr) => {
+  const hasValidScore = (score) =>
+    score?.locked === true &&
+    score.actualSips != null &&
+    Number.isFinite(Number(score.actualSips)) &&
+    score.effectiveScore != null &&
+    Number.isFinite(Number(score.effectiveScore));
+  const txRes = await fb.runTransaction(roomRef(), (curr) => {
     if (!curr) return curr;
-    if (curr.evaluated) return;
-    curr.scores = curr.scores || {};
-    curr.participantIds = activePlayers.map((player) => player.id);
+    const hole = curr.holes?.[holeId];
+    if (!hole || hole.evaluated) return;
+    const activePlayers = Object.entries(curr.players || {})
+      .filter(([, player]) => player && !player.removed && !player.paused)
+      .map(([id]) => id);
+    if (!activePlayers.length) return;
+    hole.scores = hole.scores || {};
+    if (!force && !activePlayers.every((id) => hasValidScore(hole.scores[id]))) return;
+    hole.participantIds = activePlayers;
 
+    const history = curr.court?.history || {};
+    const effectivePreload = (score) => {
+      const ids = Array.isArray(score.wheelHandicapHistoryIds) ? score.wheelHandicapHistoryIds : [];
+      const undoneCount = ids.filter((id) => !history[id] || history[id].undone).length;
+      return Math.max(0, (Number(score.preloadApplied) || 0) - undoneCount);
+    };
     const contenders = activePlayers
-      .map((p) => ({ id: p.id, sc: curr.scores[p.id] }))
-      .filter((x) => x.sc?.locked && !x.sc.skipped && !x.sc.kulanzSkip && !x.sc.fullSpill && !x.sc.deliberateSpill)
-      .map((x) => ({
-        id: x.id,
-        effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
+      .map((id) => ({ id, score: hole.scores[id] }))
+      .filter(({ score }) =>
+        hasValidScore(score) &&
+        Number(score.actualSips) > 0 &&
+        !score.skipped &&
+        !score.kulanzSkip &&
+        !score.fullSpill &&
+        !score.deliberateSpill
+      )
+      .map(({ id, score }) => ({
+        id,
+        effSips: Number(score.actualSips) + effectivePreload(score)
       }));
-
-    const minSips = contenders.length > 0
-      ? Math.min(...contenders.map((c) => c.effSips))
-      : null;
+    const minSips = contenders.length > 0 ? Math.min(...contenders.map((item) => item.effSips)) : null;
     const winners = minSips === null
       ? []
-      : contenders.filter((c) => c.effSips === minSips).map((c) => c.id);
-    curr.bossId = winners.length > 0 ? cryptoPick(winners) : null;
-    Object.keys(curr.scores).forEach((pid) => {
-      if (curr.scores[pid]) curr.scores[pid].crown = winners.includes(pid);
+      : contenders.filter((item) => item.effSips === minSips).map((item) => item.id);
+    hole.bossId = winners.length > 0 ? cryptoPick(winners) : null;
+    Object.keys(hole.scores).forEach((pid) => {
+      if (hole.scores[pid]) hole.scores[pid].crown = winners.includes(pid);
     });
-
-    curr.evaluated = true;
-    curr.evaluatedAt = Date.now();
-    curr.winnerIds = winners;
+    hole.evaluated = true;
+    hole.evaluatedAt = Date.now();
+    hole.winnerIds = winners;
     return curr;
   });
 
-  if (txRes.committed !== true) return;
-  const evaluatedHole = txRes.snapshot.val();
+  if (txRes.committed !== true) {
+    if (txRes.snapshot.val()?.holes?.[holeId]?.evaluated) {
+      await reconcileEvaluatedHole(holeId);
+    }
+    return;
+  }
+  const committedRoom = txRes.snapshot.val();
+  const evaluatedHole = committedRoom?.holes?.[holeId];
+  if (!evaluatedHole?.evaluated) return;
+  const h = evaluatedHole;
   const winnersResult = Array.isArray(evaluatedHole?.winnerIds) ? evaluatedHole.winnerIds : [];
   const bossResult = evaluatedHole?.bossId || null;
 
@@ -1712,10 +1777,14 @@ async function evaluateHoleIfReady(holeId, force = false) {
   }
 
   // 2) 3-Phasen-Bucket-Shift atomar pro aktivem Spieler (Handicap +1 max. 1x pro Loch)
+  const activePlayers = Object.entries(committedRoom?.players || {})
+    .filter(([, player]) => player && !player.removed && !player.paused)
+    .map(([id]) => id);
   await Promise.all(
-    activePlayers.map((p) =>
-      fb.runTransaction(roomRef(`players/${p.id}`), (currP) => {
-        if (!currP || currP.removed || currP.paused) return;
+    activePlayers.map((playerId) =>
+      fb.runTransaction(roomRef(`players/${playerId}`), (currP) => {
+        if (!currP) return currP;
+        if (currP.removed || currP.paused) return;
         const shifted = computeShiftedBuckets(currP);
         return { ...currP, ...shifted };
       })
@@ -1723,37 +1792,35 @@ async function evaluateHoleIfReady(holeId, force = false) {
   );
 
   if (winnersResult.length > 0) {
-    const names = winnersResult.map((id) => latest.players?.[id]?.name || "?").join(", ");
-    const bossName = latest.players?.[bossResult]?.name || "";
+    const names = winnersResult.map((id) => committedRoom.players?.[id]?.name || "?").join(", ");
+    const bossName = committedRoom.players?.[bossResult]?.name || "";
     const extra = winnersResult.length > 1 ? ` (Loch-Boss: ${bossName})` : "";
-    await addFeed("eval", `Loch ${h.order} ausgewertet — Krone an: ${names}${extra}. Handicaps weitergerückt.`, force);
+    await addFeedAfterCommit("eval", `Loch ${h.order} ausgewertet — Krone an: ${names}${extra}. Handicaps weitergerückt.`, force);
   } else {
-    await addFeed("eval", `Loch ${h.order} abgeschlossen. Handicaps weitergerückt.`, force);
+    await addFeedAfterCommit("eval", `Loch ${h.order} abgeschlossen. Handicaps weitergerückt.`, force);
   }
 }
 
 async function reconcileEvaluatedHole(holeId) {
-  const holeSnap = await fb.get(roomRef(`holes/${holeId}`));
-  const h = holeSnap.val();
-  if (!h?.evaluated) return;
-  const roomSnap = await fb.get(roomRef());
-  const activePlayerIds = Object.entries(roomSnap.val()?.players || {})
-    .filter(([, player]) => player && !player.removed && !player.paused)
-    .map(([id]) => id);
-
   let oldWinnerIds = [];
 
-  const txRes = await fb.runTransaction(roomRef(`holes/${holeId}`), (curr) => {
+  const txRes = await fb.runTransaction(roomRef(), (room) => {
     oldWinnerIds = [];
-    if (!curr) return curr;
-    if (!curr.evaluated) return;
+    if (!room) return room;
+    const curr = room.holes?.[holeId];
+    if (!curr?.evaluated) return;
     oldWinnerIds = Array.isArray(curr.winnerIds) ? [...curr.winnerIds] : [];
     curr.scores = curr.scores || {};
 
     const participants = new Set(
       Array.isArray(curr.participantIds)
         ? curr.participantIds
-        : [...activePlayerIds, ...oldWinnerIds]
+        : [
+            ...Object.entries(room.players || {})
+              .filter(([, player]) => player && !player.removed && !player.paused)
+              .map(([id]) => id),
+            ...oldWinnerIds
+          ]
     );
     const hasValidScore = (score) =>
       score?.locked === true &&
@@ -1761,8 +1828,14 @@ async function reconcileEvaluatedHole(holeId) {
       Number.isFinite(Number(score.actualSips)) &&
       score.effectiveScore != null &&
       Number.isFinite(Number(score.effectiveScore));
-    for (const id of activePlayerIds) {
-      if (hasValidScore(curr.scores[id])) participants.add(id);
+    const history = room.court?.history || {};
+    const effectivePreload = (score) => {
+      const ids = Array.isArray(score.wheelHandicapHistoryIds) ? score.wheelHandicapHistoryIds : [];
+      const inactiveCount = ids.filter((id) => !history[id] || history[id].undone).length;
+      return Math.max(0, (Number(score.preloadApplied) || 0) - inactiveCount);
+    };
+    for (const [id, score] of Object.entries(curr.scores)) {
+      if (hasValidScore(score)) participants.add(id);
     }
     curr.participantIds = [...participants];
 
@@ -1780,7 +1853,7 @@ async function reconcileEvaluatedHole(holeId) {
       )
       .map((x) => ({
         id: x.id,
-        effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
+        effSips: (Number(x.sc.actualSips) || 0) + effectivePreload(x.sc)
       }));
 
     let newWinnerIds = [];
@@ -1797,11 +1870,12 @@ async function reconcileEvaluatedHole(holeId) {
       if (curr.scores[pid]) curr.scores[pid].crown = newWinnerIds.includes(pid);
     });
     curr.winnerIds = newWinnerIds;
-    return curr;
+    room.holes[holeId] = curr;
+    return room;
   });
 
   if (txRes.committed === true) {
-    const committedHole = txRes.snapshot.val();
+    const committedHole = txRes.snapshot.val()?.holes?.[holeId];
     const newWinnerIds = Array.isArray(committedHole?.winnerIds) ? committedHole.winnerIds : [];
     const removed = oldWinnerIds.filter((id) => !newWinnerIds.includes(id));
     const added = newWinnerIds.filter((id) => !oldWinnerIds.includes(id));
@@ -1826,14 +1900,21 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
   if (!h || !target) return;
 
   const existingScore = h.scores?.[targetPid] || null;
+  const forfeitedHandicapIds = Array.isArray(existingScore?.forfeitedHandicapIds)
+    ? [...existingScore.forfeitedHandicapIds]
+    : [];
+  const restoringForfeitedHandicaps = !skipped && !kulanzSkip && !fullSpill && !deliberateSpill &&
+    forfeitedHandicapIds.length > 0;
   const originalPreload = Number(
     existingScore?.originalPreload ??
     existingScore?.preloadApplied ??
     getHolePreload(target)
   ) || 0;
-  const preload = existingScore?.locked
-    ? originalPreload
-    : getHolePreload(target);
+  const preload = restoringForfeitedHandicaps
+    ? forfeitedHandicapIds.length
+    : existingScore?.locked
+      ? originalPreload
+      : getHolePreload(target);
   const hasGegenwind = Boolean(
     existingScore?.locked
       ? existingScore.hasGegenwind
@@ -1866,13 +1947,22 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
   }
 
   const now = Date.now();
+  const existingHistoryIds = Array.isArray(existingScore?.wheelHandicapHistoryIds)
+    ? existingScore.wheelHandicapHistoryIds
+    : [];
+  const activeHandicapIds = existingScore?.locked
+    ? [...(forfeitedHandicapIds.length > 0 ? forfeitedHandicapIds : existingHistoryIds)]
+    : [...(target.activeThisHole?.wheelHandicapHistoryIds || [])];
   await fb.update(roomRef(`holes/${holeId}/scores/${targetPid}`), {
     actualSips: finalSips,
     preloadApplied: isSpecialOut ? 0 : preload,
     originalPreload,
     wheelHandicapHistoryIds: isSpecialOut
       ? []
-      : [...(existingScore?.wheelHandicapHistoryIds || target.activeThisHole?.wheelHandicapHistoryIds || [])],
+      : restoringForfeitedHandicaps
+        ? forfeitedHandicapIds
+        : activeHandicapIds,
+    forfeitedHandicapIds: isSpecialOut ? activeHandicapIds : [],
     hasGegenwind,
     skipped: Boolean(skipped),
     kulanzSkip: Boolean(kulanzSkip),
@@ -1880,7 +1970,6 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
     deliberateSpill: Boolean(deliberateSpill),
     locked: true,
     effectiveScore,
-    crown: false,
     ...(!existingScore?.locked ? { lockedAt: now } : {}),
     editedByAdminAt: now
   });
@@ -1889,7 +1978,7 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
   else await evaluateHoleIfReady(holeId, false);
 
   const suffix = label ? ` (${label})` : "";
-  await addFeed("admin", `Host hat Score von ${target.name} an Loch ${h.order} auf ${formatScore(effectiveScore)}${suffix} korrigiert.`, true, { playerId: targetPid });
+  await addFeedAfterCommit("admin", `Host hat Score von ${target.name} an Loch ${h.order} auf ${formatScore(effectiveScore)}${suffix} korrigiert.`, true, { playerId: targetPid });
   showToast("Score aktualisiert", "success");
   return true;
 }
@@ -1905,7 +1994,7 @@ async function adminRemovePlayerScore(holeId, targetPid) {
 
   await fb.remove(roomRef(`holes/${holeId}/scores/${targetPid}`));
   if (h.evaluated) await reconcileEvaluatedHole(holeId);
-  await addFeed("admin", `Host hat Score von ${target.name} an Loch ${h.order} entfernt.`, true, { playerId: targetPid });
+  await addFeedAfterCommit("admin", `Host hat Score von ${target.name} an Loch ${h.order} entfernt.`, true, { playerId: targetPid });
   showToast("Score entfernt", "success");
 }
 
@@ -2087,7 +2176,7 @@ async function rerollTabuWords(uid, customWords = null) {
   const words = Array.isArray(customWords) && customWords.length > 0
     ? customWords.map((w) => w.trim()).filter(Boolean).slice(0, 4)
     : pickRandomTabuWords();
-  if (words.length === 0) return;
+  if (words.length === 0) return false;
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
     const list = Array.isArray(curr) ? curr.map((x) => ({ ...x })) : [];
     const item = list.find((x) => x.uid === uid);
@@ -2097,6 +2186,7 @@ async function rerollTabuWords(uid, customWords = null) {
   });
   await addFeed("rule", `🚫 Neue Tabu-Wörter: ${words.join(", ")}.`, true);
   showToast("Tabu-Wörter aktualisiert", "success");
+  return true;
 }
 
 /* =========================================================
@@ -2110,32 +2200,36 @@ async function createCourtCase({ accusedId, reason, ruleKey = null, holeId = nul
 
   const targetHoleId = holeId || getCurrentRuleHoleId(state.room);
   const caseId = generateId("case");
+  const latestRoomSnap = await fb.get(roomRef());
+  const latestRoom = latestRoomSnap.val();
+  if (!latestRoom?.meta || !latestRoom.players?.[accusedId] || !latestRoom.players?.[accuserId]) {
+    showToast("Spieler oder Raum ist nicht mehr verfügbar.", "error");
+    return false;
+  }
+  if (ruleKey &&
+      countPlayerRuleViolationsAtHole(latestRoom, accusedId, ruleKey, targetHoleId) >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
+    showToast(`Limit erreicht: Max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel & Loch.`, "error");
+    return false;
+  }
+  const newCase = {
+    caseId,
+    status: "pending",
+    kind: "wheel",
+    accusedId,
+    accuserId,
+    reason: reason.trim() || "Regelverstoß",
+    ruleKey: ruleKey || null,
+    holeId: targetHoleId,
+    createdAt: Date.now()
+  };
   let failure = null;
-  const tx = await fb.runTransaction(roomRef(), (room) => {
+  const tx = await fb.runTransaction(roomRef("court/activeCase"), (activeCase) => {
     failure = null;
-    if (!room) return;
-    const activeCase = room.court?.activeCase;
     if (activeCase && ["pending", "spinning"].includes(activeCase.status)) {
       failure = "active";
       return;
     }
-    if (ruleKey && countPlayerRuleViolationsAtHole(room, accusedId, ruleKey, targetHoleId) >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
-      failure = "limit";
-      return;
-    }
-    room.court = room.court || {};
-    room.court.activeCase = {
-      caseId,
-      status: "pending",
-      kind: "wheel",
-      accusedId,
-      accuserId,
-      reason: reason.trim() || "Regelverstoß",
-      ruleKey: ruleKey || null,
-      holeId: targetHoleId,
-      createdAt: Date.now()
-    };
-    return room;
+    return newCase;
   });
   if (!tx.committed) {
     showToast(failure === "limit"
@@ -2146,7 +2240,7 @@ async function createCourtCase({ accusedId, reason, ruleKey = null, holeId = nul
 
   state.courtOpenManual = true;
   state.dismissedCaseId = null;
-  await addFeed("court", `🚨 ${accuser.name} hat ${accused.name} gepetzt (${reason.trim() || "Regelverstoß"}).`);
+  await addFeedAfterCommit("court", `🚨 ${accuser.name} hat ${accused.name} gepetzt (${reason.trim() || "Regelverstoß"}).`);
   return true;
 }
 
@@ -2175,9 +2269,10 @@ async function bookCourtHistoryEntry({
   const resolvedBy = state.room?.players?.[state.playerId]?.name || "Spieler";
   let failure = null;
   const tx = await fb.runTransaction(roomRef(), (room) => {
+    if (!room) return room;
     failure = null;
     let handicapTargetBucket = null;
-    if (!room?.players?.[playerId]) return;
+    if (!room.players?.[playerId]) return;
     if (kind === "yellow_card_hit" && room.players[playerId].yellowCard !== true) {
       failure = "yellow-used";
       return;
@@ -2192,15 +2287,13 @@ async function bookCourtHistoryEntry({
     player.courtCount = (Number(player.courtCount) || 0) + 1;
     if (clearsYellowCard) player.yellowCard = false;
     if (handicapAdded > 0) {
-      const nextHandicap = Number(player.pendingNextHole?.wheelHandicap) || 0;
-      handicapTargetBucket = nextHandicap < 1 ? "pendingNextHole" : "pendingAfterNext";
-      player[handicapTargetBucket] = player[handicapTargetBucket] || {};
-      player[handicapTargetBucket].wheelHandicap =
-        (Number(player[handicapTargetBucket].wheelHandicap) || 0) + handicapAdded;
-      player[handicapTargetBucket].wheelHandicapHistoryIds = [
-        ...(player[handicapTargetBucket].wheelHandicapHistoryIds || []),
-        historyId
-      ];
+      const bucketUpdate = updateWheelHandicapBuckets(player, historyId);
+      if (!bucketUpdate.changed) {
+        failure = "handicap-capacity";
+        return;
+      }
+      handicapTargetBucket = bucketUpdate.targetBucket;
+      Object.assign(player, bucketUpdate.player);
     }
     room.players[playerId] = player;
     room.court = room.court || {};
@@ -2229,6 +2322,10 @@ async function bookCourtHistoryEntry({
     return room;
   });
   if (!tx.committed) {
+    if (failure === "handicap-capacity") {
+      showToast("Kein freier Handicap-Bucket verfügbar.", "error");
+      return false;
+    }
     if (failure === "yellow-used") {
       showToast("Die Gelbe Karte wurde bereits verbraucht.", "error");
       return false;
@@ -2240,13 +2337,13 @@ async function bookCourtHistoryEntry({
     throw new Error(`Gerichts-Eintrag für ${playerName} konnte nicht gebucht werden.`);
   }
 
-  await addFeed("court", `${emoji} ${playerName}: ${reason} (+${pointsAdded} Punkt${pointsAdded === 1 ? "" : "e"}, kein Glücksrad).`);
+  await addFeedAfterCommit("court", `${emoji} ${playerName}: ${reason} (+${pointsAdded} Punkt${pointsAdded === 1 ? "" : "e"}, kein Glücksrad).`);
   triggerFeedback(pointsAdded > 0 ? "danger" : "gold");
   showToast("Strafe eingetragen", "success");
   return true;
 }
 
-async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolutionType, outcome }) {
+async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expectedCaseId = null, resolutionType, outcome }) {
   if (resolutionType === "direct" && !state.isHost) {
     showToast("Direkt-Strafen darf nur ein Admin vergeben.", "error");
     return false;
@@ -2261,7 +2358,9 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
   const resolvedByName = state.room?.players?.[state.playerId]?.name || "Spieler";
   let failure = null;
   const timestamp = Date.now();
+  const caseIdToResolve = expectedCaseId || state.room?.court?.activeCase?.caseId || null;
   const tx = await fb.runTransaction(roomRef(), (room) => {
+    if (!room) return room;
     failure = null;
     penaltyPointsAdded = 0;
     wheelHandicapAdded = 0;
@@ -2274,7 +2373,7 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
       failure = "permission";
       return;
     }
-    if (!currCase || currCase.status !== expectedStatus ||
+    if (!currCase || (caseIdToResolve && currCase.caseId !== caseIdToResolve) || currCase.status !== expectedStatus ||
         (expectedSpinId && currCase.spinId !== expectedSpinId)) {
       failure = "stale";
       return;
@@ -2314,13 +2413,13 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
     if (yellowCardSet) player.yellowCard = true;
     if (outcome.yellowCardCleared) player.yellowCard = false;
     if (wheelHandicapAdded > 0 && handicapTargetBucket) {
-      player[handicapTargetBucket] = { ...(player[handicapTargetBucket] || {}) };
-      player[handicapTargetBucket].wheelHandicap =
-        (Number(player[handicapTargetBucket].wheelHandicap) || 0) + wheelHandicapAdded;
-      player[handicapTargetBucket].wheelHandicapHistoryIds = [
-        ...(player[handicapTargetBucket].wheelHandicapHistoryIds || []),
-        historyId
-      ];
+      const bucketUpdate = updateWheelHandicapBuckets(player, historyId);
+      if (!bucketUpdate.changed) {
+        failure = "handicap-capacity";
+        return;
+      }
+      handicapTargetBucket = bucketUpdate.targetBucket;
+      Object.assign(player, bucketUpdate.player);
     }
 
     const resolvedCase = {
@@ -2369,12 +2468,16 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
   });
   if (!tx.committed) {
     if (failure === "permission") showToast("Admin-Rechte fehlen.", "error");
+    if (failure === "handicap-capacity") showToast("Kein freier Handicap-Bucket verfügbar.", "error");
     return false;
   }
-  const resolvedCase = tx.snapshot.val()?.court?.activeCase;
-  const accused = tx.snapshot.val()?.players?.[resolvedCase?.accusedId];
+  const committedRoom = tx.snapshot.val();
+  const resolvedCase = committedRoom?.court?.activeCase;
+  if (tx.committed !== true || resolvedCase?.caseId !== caseIdToResolve) return false;
+  const accused = committedRoom?.players?.[resolvedCase.accusedId];
+  if (!accused) return false;
 
-  await addFeed("court", `${outcome.emoji || "⚖️"} Gericht (${accused.name}): ${outcome.label} — ${appliedSummary}`);
+  await addFeedAfterCommit("court", `${outcome.emoji || "⚖️"} Gericht (${accused.name}): ${outcome.label} — ${appliedSummary}`);
   triggerFeedback(penaltyPointsAdded > 0 ? "danger" : outcome.type === "free" ? "green" : "gold");
   return true;
 }
@@ -2467,12 +2570,17 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
   let entrySnapshot = null;
   let affectedHoleIds = [];
   let redirectedToPending = false;
+  let missingHandicapReference = false;
+  let redoBucketUnavailable = false;
   const decidedBy = state.room?.players?.[state.playerId]?.name || "Host";
   const timestamp = Date.now();
   const tx = await fb.runTransaction(roomRef(), (room) => {
+    if (!room) return room;
     entrySnapshot = null;
     affectedHoleIds = [];
     redirectedToPending = false;
+    missingHandicapReference = false;
+    redoBucketUnavailable = false;
     const history = room?.court?.history || {};
     const current = history[historyId];
     const player = room?.players?.[targetPid];
@@ -2488,11 +2596,7 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
       player[bucket]?.wheelHandicapHistoryIds?.includes(historyId)
     );
     const handicap = Number(current.wheelHandicapAdded) || 0;
-    const undoBucket = shouldUndo
-      ? (scoreRefs.length
-          ? ((Number(player.pendingNextHole?.wheelHandicap) || 0) < 1 ? "pendingNextHole" : "pendingAfterNext")
-          : foundBucket || current.handicapTargetBucket)
-      : null;
+    const undoBucket = shouldUndo && foundBucket ? foundBucket : null;
     const updatedEntry = {
       ...current,
       undone: shouldUndo,
@@ -2504,6 +2608,7 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
           }
         : { redoneAt: timestamp, redoneBy: decidedBy })
     };
+    if (shouldUndo) updatedEntry.undoRemovedBucket = null;
     history[historyId] = updatedEntry;
 
     const allPlayerHistory = Object.entries(history)
@@ -2532,52 +2637,57 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
     if (handicap > 0) {
       if (shouldUndo) {
         if (foundBucket) {
-          const bucket = { ...nextPlayer[foundBucket] };
-          bucket.wheelHandicap = Math.max(0, (Number(bucket.wheelHandicap) || 0) - handicap);
-          bucket.wheelHandicapHistoryIds = (bucket.wheelHandicapHistoryIds || []).filter((id) => id !== historyId);
-          nextPlayer[foundBucket] = bucket;
+          const bucketUpdate = updateWheelHandicapBuckets(nextPlayer, historyId, { remove: true });
+          Object.assign(nextPlayer, bucketUpdate.player);
+          updatedEntry.undoRemovedBucket = bucketUpdate.changed ? bucketUpdate.targetBucket : null;
         }
         for (const [holeId, hole] of scoreRefs) {
           const score = { ...hole.scores[targetPid] };
-          const previousPreload = Number(score.preloadApplied) || 0;
-          const previousOriginalPreload = Number(score.originalPreload ?? previousPreload) || 0;
-          score.wheelHandicapHistoryIds = (score.wheelHandicapHistoryIds || []).filter((id) => id !== historyId);
-          score.preloadApplied = Math.max(0, previousPreload - handicap);
-          score.originalPreload = Math.max(0, previousOriginalPreload - handicap);
-          if (!score.skipped && !score.kulanzSkip && !score.fullSpill && !score.deliberateSpill) {
-            score.effectiveScore = calcHoleDrinkScore({
-              actualSips: score.actualSips,
-              preloadApplied: score.preloadApplied,
-              par: hole.par,
-              deckel: hole.deckel,
-              drinkCategory: hole.drinkCategory,
-              hasGegenwind: Boolean(score.hasGegenwind)
-            });
-          }
           hole.scores[targetPid] = score;
           affectedHoleIds.push(holeId);
         }
-      } else if (!scoreRefs.length) {
-        let bucket = updatedEntry.undoBucket || current.handicapTargetBucket || "pendingNextHole";
+      } else if (!scoreRefs.length || current.undoRemovedBucket) {
+        let bucket = current.undoRemovedBucket;
+        if (bucket && (Number(nextPlayer[bucket]?.wheelHandicap) || 0) >= 1) bucket = null;
+        if (!bucket) {
+          bucket = ["pendingNextHole", "pendingAfterNext"].find((name) =>
+            (Number(nextPlayer[name]?.wheelHandicap) || 0) < 1
+          ) || null;
+        }
+        if (!current.undoRemovedBucket) {
+          redoBucketUnavailable = true;
+          return;
+        }
+        if (!bucket) {
+          redoBucketUnavailable = true;
+          return;
+        }
         if (bucket === "activeThisHole") {
           bucket = (Number(nextPlayer.pendingNextHole?.wheelHandicap) || 0) < 1
             ? "pendingNextHole"
             : "pendingAfterNext";
           redirectedToPending = true;
         }
-        nextPlayer[bucket] = { ...(nextPlayer[bucket] || {}) };
-        const ids = nextPlayer[bucket].wheelHandicapHistoryIds || [];
-        if (!ids.includes(historyId)) {
-          nextPlayer[bucket].wheelHandicap =
-            (Number(nextPlayer[bucket].wheelHandicap) || 0) + handicap;
-          nextPlayer[bucket].wheelHandicapHistoryIds = [...ids, historyId];
+        const bucketUpdate = updateWheelHandicapBuckets(nextPlayer, historyId, { preferredBucket: bucket });
+        if (!bucketUpdate.changed) {
+          redoBucketUnavailable = true;
+          return;
         }
+        Object.assign(nextPlayer, bucketUpdate.player);
+        updatedEntry.redoBucket = bucketUpdate.targetBucket;
       }
+    }
+    if (shouldUndo && handicap > 0 && !foundBucket && !scoreRefs.length) {
+      missingHandicapReference = true;
     }
     room.players[targetPid] = nextPlayer;
     return room;
   });
-  if (!tx.committed || !entrySnapshot) return false;
+  if (!tx.committed || !entrySnapshot) {
+    if (redoBucketUnavailable) showToast("Redo abgebrochen: Es gibt keinen freien Handicap-Bucket.", "error");
+    return false;
+  }
+  if (missingHandicapReference) showToast("Undo markiert, aber das Handicap war weder im Bucket noch im Score referenziert.", "error");
   for (const holeId of affectedHoleIds) await reconcileEvaluatedHole(holeId);
 
   if (!silent) {
@@ -2585,7 +2695,7 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
     const verb = shouldUndo ? "Undo" : "Redo";
     const restoredHandicap = Number(entrySnapshot.wheelHandicapAdded) || 0;
     await addFeed("court", `${verb}: ${playerName} (${entrySnapshot.label || entrySnapshot.reason}).`, true, { playerId: targetPid });
-    showToast(
+    if (!missingHandicapReference) showToast(
       shouldUndo
         ? "Urteil rückgängig gemacht"
         : redirectedToPending || restoredHandicap > 0
@@ -2605,6 +2715,10 @@ function openPlayerCleanupModal(targetPid) {
   if (!state.isHost) return;
   const player = state.room?.players?.[targetPid];
   if (!player) return;
+  if (!state.isPinHost && (targetPid === state.room?.meta?.hostPlayerId || player.isAdmin)) {
+    showToast("Co-Admins dürfen Haupt-Host oder andere Admins nicht bereinigen.", "error");
+    return;
+  }
 
   const holes = getSortedHoles(state.room);
   const allHistory = Object.entries(state.room?.court?.history || {})
@@ -2756,7 +2870,8 @@ function openPlayerCleanupModal(targetPid) {
         });
       });
 
-      $("#btn-cleanup-undo-accuser", root)?.addEventListener("click", async () => {
+      $("#btn-cleanup-undo-accuser", root)?.addEventListener("click", async (event) => {
+        const btn = event.currentTarget;
         const ok = await confirmAction({
           title: "Alle Meldungen widerrufen?",
           message: `${asAccuserActive.length} aktive Meldung(en) von ${player.name} werden rückgängig gemacht.`,
@@ -2765,19 +2880,23 @@ function openPlayerCleanupModal(targetPid) {
           danger: true
         });
         if (!ok) return;
-        if (!state.isHost) {
-          showToast("Admin-Rechte fehlen.", "error");
-          return;
-        }
-        for (const h of asAccuserActive) {
-          await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true });
-        }
-        await addFeed("court", `Host hat ${asAccuserActive.length} Meldung(en) von ${player.name} bereinigt.`, true, { playerId: targetPid });
-        showToast("Meldungen widerrufen", "success");
-        openPlayerCleanupModal(targetPid);
+        await runSafeAction(btn, async () => {
+          let undoneCount = 0;
+          for (const h of asAccuserActive) {
+            if (await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true })) undoneCount += 1;
+          }
+          if (!undoneCount) {
+            showToast("Keine Meldung konnte widerrufen werden.", "error");
+            return false;
+          }
+          await addFeedAfterCommit("court", `Host hat ${undoneCount} Meldung(en) von ${player.name} bereinigt.`, true, { playerId: targetPid });
+          showToast(`${undoneCount} Meldung(en) widerrufen`, "success");
+          openPlayerCleanupModal(targetPid);
+        }, "Meldungen konnten nicht widerrufen werden.");
       });
 
-      $("#btn-cleanup-undo-accused", root)?.addEventListener("click", async () => {
+      $("#btn-cleanup-undo-accused", root)?.addEventListener("click", async (event) => {
+        const btn = event.currentTarget;
         const ok = await confirmAction({
           title: "Alle Strafen widerrufen?",
           message: `${asAccusedActive.length} aktive Urteile/Strafen gegen ${player.name} werden rückgängig gemacht.`,
@@ -2786,16 +2905,19 @@ function openPlayerCleanupModal(targetPid) {
           danger: true
         });
         if (!ok) return;
-        if (!state.isHost) {
-          showToast("Admin-Rechte fehlen.", "error");
-          return;
-        }
-        for (const h of asAccusedActive) {
-          await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true });
-        }
-        await addFeed("court", `Host hat ${asAccusedActive.length} Strafe(n) von ${player.name} widerrufen.`, true, { playerId: targetPid });
-        showToast("Strafen widerrufen", "success");
-        openPlayerCleanupModal(targetPid);
+        await runSafeAction(btn, async () => {
+          let undoneCount = 0;
+          for (const h of asAccusedActive) {
+            if (await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true })) undoneCount += 1;
+          }
+          if (!undoneCount) {
+            showToast("Keine Strafe konnte widerrufen werden.", "error");
+            return false;
+          }
+          await addFeedAfterCommit("court", `Host hat ${undoneCount} Strafe(n) von ${player.name} widerrufen.`, true, { playerId: targetPid });
+          showToast(`${undoneCount} Strafe(n) widerrufen`, "success");
+          openPlayerCleanupModal(targetPid);
+        }, "Strafen konnten nicht widerrufen werden.");
       });
 
       $$("[data-cleanup-edit-score]", root).forEach((btn) => {
@@ -2966,13 +3088,21 @@ function syncCourtOverlay() {
         return;
       }
       try {
-        await applyCourtOutcome({
+        const applied = await applyCourtOutcome({
           expectedStatus: "spinning",
           expectedSpinId: spinId,
+          expectedCaseId: activeCase.caseId,
           resolutionType: "wheel",
           outcome: slice
         });
-        wheelFinalizeErrorSpinId = null;
+        if (applied) {
+          wheelFinalizeErrorSpinId = null;
+        } else {
+          activeSpinTimerId = null;
+          wheelFinalizeErrorSpinId = spinId;
+          state.renderedCourtKey = null;
+          syncCourtOverlay();
+        }
       } catch (error) {
         activeSpinTimerId = null;
         wheelFinalizeErrorSpinId = spinId;
@@ -2994,6 +3124,10 @@ function syncCourtOverlay() {
 
   const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}|${activeCase.status === "spinning" ? "" : `${Boolean(accused?.yellowCard)}|${settings.petzMode}`}`;
 
+  if (clapperResetTimer) {
+    clearTimeout(clapperResetTimer);
+    clapperResetTimer = null;
+  }
   if (state.renderedCourtKey === key) return;
   state.renderedCourtKey = key;
 
@@ -3022,7 +3156,7 @@ function syncCourtOverlay() {
           </div>
 
           ${wheelAllowed ? `
-            <div class="wheel-stage wheel-stage-clean" style="width:236px;height:236px;">
+            <div class="wheel-stage wheel-stage-clean" style="width:236px;">
               <div class="wheel-pointer wheel-pointer-live"></div>
               <div class="wheel-rotator wheel-rotator-live">${buildWheelSvg()}</div>
               <div class="wheel-hub">⚖️</div>
@@ -3061,7 +3195,7 @@ function syncCourtOverlay() {
         </div>
         <div class="modal-body" style="text-align:center;">
           <div class="text-xs muted">${escapeHtml(activeCase.reason)}</div>
-          <div class="wheel-stage wheel-stage-clean" style="width:274px;height:274px;">
+          <div class="wheel-stage wheel-stage-clean" style="width:274px;">
             <div class="wheel-pointer wheel-pointer-live" id="live-wheel-pointer"></div>
             <div class="wheel-rotator wheel-rotator-live" id="live-wheel-rotator" style="transform:rotate(0deg);">${buildWheelSvg()}</div>
             <div class="wheel-hub">⛳</div>
@@ -3476,9 +3610,6 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
     return;
   }
   const isEdit = Boolean(existingHole);
-  const hasLockedScores = Boolean(
-    existingHole && Object.values(existingHole.scores || {}).some((score) => score?.locked === true)
-  );
   const existingDrinkCategory = existingHole?.drinkCategory || "normal";
   const currentCategory = existingHole?.category ||
     DRINK_CATEGORIES[existingDrinkCategory]?.label ||
@@ -3507,7 +3638,7 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
       <input id="hole-name" type="text" class="input" maxlength="36" value="${escapeHtml(existingHole?.name || "")}" placeholder="z. B. Clubhaus Bar" />
 
       <label class="field-label" for="hole-category" style="margin-top:10px;">Kategorie</label>
-      <select id="hole-category" class="input" ${hasLockedScores ? "disabled" : ""}>${categoryOptions}</select>
+      <select id="hole-category" class="input">${categoryOptions}</select>
 
       <label class="field-label" for="hole-drink" style="margin-top:10px;">Getränk (für dieses Loch)</label>
       <input id="hole-drink" type="text" class="input" list="drink-presets-list"
@@ -3521,14 +3652,13 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
       <div class="grid-2" style="margin-top:10px;">
         <div>
           <label class="field-label" for="hole-par">Par (Schlucke)</label>
-          <input id="hole-par" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.par ?? currentDefaults.par))}" ${hasLockedScores ? "disabled" : ""} />
+          <input id="hole-par" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.par ?? currentDefaults.par))}" />
         </div>
         <div>
           <label class="field-label" for="hole-cap">Deckel (+)</label>
-          <input id="hole-cap" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.cap ?? existingHole?.deckel ?? currentDefaults.cap))}" ${hasLockedScores ? "disabled" : ""} />
+          <input id="hole-cap" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.cap ?? existingHole?.deckel ?? currentDefaults.cap))}" />
         </div>
       </div>
-      ${hasLockedScores ? `<div class="field-hint">Par, Deckel und Kategorie sind gesperrt, weil bereits ein Score auf diesem Loch gesperrt ist.</div>` : ""}
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
@@ -3547,20 +3677,54 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
     }
   });
 
-  $("#hole-save-btn")?.addEventListener("click", async () => {
+  $("#hole-save-btn")?.addEventListener("click", async (event) => {
+    const saveButton = event.currentTarget;
     if (!state.isHost) {
       showToast("Admin-Rechte fehlen.", "error");
       return;
     }
     const name = $("#hole-name")?.value?.trim() || "";
     if (!name) return showToast("Bitte Namen eingeben.", "error");
-    const category = categoryEl?.value || "Normal";
-    const drinkCategory = Object.keys(DRINK_CATEGORIES).find((key) => DRINK_CATEGORIES[key].label === category) ||
+    let category = categoryEl?.value || "Normal";
+    let drinkCategory = Object.keys(DRINK_CATEGORIES).find((key) => DRINK_CATEGORIES[key].label === category) ||
       existingDrinkCategory;
     const drink = $("#hole-drink")?.value?.trim() || "";
     const drinkAlt = $("#hole-drink-alt")?.value?.trim() || "";
-    const par = Math.min(15, Math.max(1, Number(parEl?.value) || 3));
-    const cap = Math.min(15, Math.max(1, Number(capEl?.value) || 3));
+    let par = Math.min(15, Math.max(1, Number(parEl?.value) || 3));
+    let cap = Math.min(15, Math.max(1, Number(capEl?.value) || 3));
+    let editSnapshot = null;
+    if (isEdit) {
+      const snap = await fb.get(roomRef(`holes/${existingHole.id}`));
+      editSnapshot = snap.val();
+      if (!editSnapshot) return showToast("Das Loch wurde inzwischen gelöscht.", "error");
+
+      const latestCategory = editSnapshot.category ||
+        DRINK_CATEGORIES[editSnapshot.drinkCategory]?.label ||
+        "Normal";
+      const latestDrinkCategory = editSnapshot.drinkCategory || existingDrinkCategory;
+      const latestPar = Number(editSnapshot.par) || getDrinkMeta(latestDrinkCategory).par;
+      const latestCap = Number(editSnapshot.deckel ?? editSnapshot.cap) || getDrinkMeta(latestDrinkCategory).deckel;
+      const lockedScores = Object.values(editSnapshot.scores || {}).some((score) => score?.locked === true);
+      const changedScoringFields = category !== latestCategory ||
+        drinkCategory !== latestDrinkCategory ||
+        par !== latestPar ||
+        cap !== latestCap;
+      if (lockedScores && changedScoringFields) {
+        const confirmedRecalculation = await confirmAction({
+          title: "Gesperrte Scores neu berechnen?",
+          message: `Par, Deckel oder Getränkekategorie von Loch ${editSnapshot.order} ändern alle gesperrten Scores und gleichen gegebenenfalls Kronen neu ab.`,
+          confirmText: "Scores neu berechnen",
+          cancelText: "Änderungen verwerfen",
+          danger: true
+        });
+        if (!confirmedRecalculation) {
+          category = latestCategory;
+          drinkCategory = latestDrinkCategory;
+          par = latestPar;
+          cap = latestCap;
+        }
+      }
+    }
     const ok = await confirmAction({
       title: isEdit ? "Loch-Änderungen speichern?" : "Loch anlegen?",
       message: `${name}${drink ? ` · ${drink}` : ""} (${category}, Par ${par}, Deckel +${cap})`,
@@ -3574,37 +3738,113 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
     }
 
     if (isEdit) {
-      await fb.update(roomRef(`holes/${existingHole.id}`), {
-        name,
-        category,
-        drink,
-        drinkAlt,
-        drinkCategory,
-        par,
-        deckel: cap,
-        cap
-      });
-      closeModal();
-      await addFeed("hole", `Loch ${existingHole.order} angepasst: ${name}${drink ? ` (${drink})` : ""}`, true);
-      showToast("Loch aktualisiert", "success");
+      const saveEdit = async () => {
+        let needsReconfirmation = false;
+        let savedHoleOrder = editSnapshot?.order ?? existingHole.order;
+        const tx = await fb.runTransaction(roomRef(), (currRoom) => {
+          needsReconfirmation = false;
+          if (!currRoom) return currRoom;
+          const currHole = currRoom.holes?.[existingHole.id];
+          if (!currHole) return;
+          savedHoleOrder = currHole.order ?? existingHole.order;
+          const currCategory = currHole.category ||
+            DRINK_CATEGORIES[currHole.drinkCategory]?.label ||
+            "Normal";
+          const currPar = Number(currHole.par) || getDrinkMeta(currHole.drinkCategory).par;
+          const currCap = Number(currHole.deckel ?? currHole.cap) || getDrinkMeta(currHole.drinkCategory).deckel;
+          const hasLockedNow = Object.values(currHole.scores || {}).some((score) => score?.locked === true);
+          const scoreRulesChanged = category !== currCategory ||
+            drinkCategory !== (currHole.drinkCategory || existingDrinkCategory) ||
+            par !== currPar ||
+            cap !== currCap;
+          if (hasLockedNow && scoreRulesChanged && !saveButton.dataset.recalculationConfirmed) {
+            needsReconfirmation = true;
+            return;
+          }
+
+          currHole.name = name;
+          currHole.category = category;
+          currHole.drink = drink;
+          currHole.drinkAlt = drinkAlt;
+          currHole.drinkCategory = drinkCategory;
+          currHole.par = par;
+          currHole.deckel = cap;
+          currHole.cap = cap;
+          if (hasLockedNow && scoreRulesChanged) {
+            const history = currRoom.court?.history || {};
+            for (const score of Object.values(currHole.scores || {})) {
+              if (score?.locked !== true) continue;
+              if (score.kulanzSkip) {
+                score.effectiveScore = cap;
+              } else if (score.skipped || score.fullSpill || score.deliberateSpill) {
+                score.effectiveScore = calcSkipScore(cap);
+              } else {
+                const ids = Array.isArray(score.wheelHandicapHistoryIds) ? score.wheelHandicapHistoryIds : [];
+                const invalidIds = ids.filter((id) => !history[id] || history[id].undone).length;
+                const effectivePreload = Math.max(0, (Number(score.preloadApplied) || 0) - invalidIds);
+                score.effectiveScore = calcHoleDrinkScore({
+                  actualSips: score.actualSips,
+                  preloadApplied: effectivePreload,
+                  par,
+                  deckel: cap,
+                  drinkCategory,
+                  hasGegenwind: Boolean(score.hasGegenwind)
+                });
+              }
+            }
+          }
+          currRoom.holes[existingHole.id] = currHole;
+          return currRoom;
+        });
+        if (needsReconfirmation) {
+          const confirmed = await confirmAction({
+            title: "Neue Scores neu berechnen?",
+            message: "Seit dem Öffnen des Editors wurde ein Score gesperrt. Änderungen an Par, Deckel oder Getränkekategorie berechnen alle gesperrten Scores neu.",
+            confirmText: "Scores neu berechnen",
+            cancelText: "Änderungen verwerfen",
+            danger: true
+          });
+          if (!confirmed) {
+            const latestSnap = await fb.get(roomRef(`holes/${existingHole.id}`));
+            const latestHole = latestSnap.val();
+            if (!latestHole) throw new Error("Das Loch wurde inzwischen gelöscht.");
+            category = latestHole.category || DRINK_CATEGORIES[latestHole.drinkCategory]?.label || "Normal";
+            drinkCategory = latestHole.drinkCategory || existingDrinkCategory;
+            par = Number(latestHole.par) || getDrinkMeta(drinkCategory).par;
+            cap = Number(latestHole.deckel ?? latestHole.cap) || getDrinkMeta(drinkCategory).deckel;
+          } else {
+            saveButton.dataset.recalculationConfirmed = "true";
+          }
+          return saveEdit();
+        }
+        if (!tx.committed) throw new Error("Loch konnte nicht gespeichert werden.");
+        await reconcileEvaluatedHole(existingHole.id);
+        await addFeedAfterCommit("hole", `Loch ${savedHoleOrder} angepasst: ${name}${drink ? ` (${drink})` : ""}`, true);
+        showToast("Loch aktualisiert", "success");
+      };
+      const btn = saveButton;
+      const savePromise = runSafeAction(btn, saveEdit, "Loch konnte nicht gespeichert werden.");
+      if (state.online === false) {
+        closeModal();
+        void savePromise;
+      } else if (await savePromise) {
+        closeModal();
+      }
       return;
     }
 
-    await addHole({
-      name,
-      category,
-      drink,
-      drinkAlt,
-      drinkCategory,
-      par,
-      deckel: cap,
-      isExtra,
-      lat,
-      lng
-    });
-    closeModal();
-    state.pinMode = null;
-    setLeafletPinningClass(false);
+    const btn = saveButton;
+    const createPromise = runSafeAction(btn, async () => {
+      await addHole({ name, category, drink, drinkAlt, drinkCategory, par, deckel: cap, isExtra, lat, lng });
+      state.pinMode = null;
+      setLeafletPinningClass(false);
+    }, "Loch konnte nicht angelegt werden.");
+    if (state.online === false) {
+      closeModal();
+      void createPromise;
+    } else if (await createPromise) {
+      closeModal();
+    }
   });
 }
 
@@ -3635,10 +3875,14 @@ function openTabuEditModal(uid, currentWords = []) {
           $("#tabu-input", root).value = TABU_PRESETS[Number(btn.dataset.presetIdx)].join(", ");
         });
       });
-      $("#btn-save-tabu", root).addEventListener("click", async () => {
+      $("#btn-save-tabu", root).addEventListener("click", async (event) => {
         const words = $("#tabu-input", root).value.split(",").map((s) => s.trim()).filter(Boolean);
-        await rerollTabuWords(uid, words);
-        closeModal();
+        const btn = event.currentTarget;
+        const savePromise = runSafeAction(btn, () => rerollTabuWords(uid, words), "Tabu-Wörter konnten nicht gespeichert werden.");
+        if (state.online === false) {
+          closeModal();
+          void savePromise;
+        } else if (await savePromise) closeModal();
       });
     }
   });
@@ -3694,20 +3938,24 @@ function openAdminEditScoreModal(holeId, targetPid) {
       const sync = () => sipsWrap.classList.toggle("hidden", modeSel.value !== "normal");
       sync();
       modeSel.addEventListener("change", sync);
-      $("#btn-save-admin-score", root).addEventListener("click", async () => {
+      $("#btn-save-admin-score", root).addEventListener("click", async (event) => {
         if (!state.isHost) {
           showToast("Admin-Rechte fehlen.", "error");
           return;
         }
         const mode = modeSel.value;
-        const saved = await adminUpdatePlayerScore(holeId, targetPid, {
+        const btn = event.currentTarget;
+        const savePromise = runSafeAction(btn, () => adminUpdatePlayerScore(holeId, targetPid, {
           actualSips: Number($("#edit-score-sips", root).value),
           skipped: mode === "skip",
           kulanzSkip: mode === "kulanz",
           fullSpill: mode === "fullspill",
           deliberateSpill: mode === "deliberate"
-        });
-        if (saved) closeModal();
+        }), "Score konnte nicht gespeichert werden.");
+        if (state.online === false) {
+          closeModal();
+          void savePromise;
+        } else if (await savePromise) closeModal();
       });
     }
   });
@@ -4500,6 +4748,7 @@ function renderRulesTab() {
     const playerManageRows = allPlayers.map((p) => {
       const canManageStatus = canManagePlayerStatus(p.id);
       const canRemove = canRemovePlayer(p.id);
+      const canManageAdminTarget = state.isPinHost || (!p.isAdmin && p.id !== state.room.meta.hostPlayerId);
       return `
       <div class="card" style="padding:11px;background:var(--bg-soft);">
         <div class="row-between">
@@ -4509,18 +4758,18 @@ function renderRulesTab() {
           </div>
           ${p.id === state.playerId
             ? `<span class="text-xs dim">Du</span>`
-            : (state.isPinHost || p.id !== state.room.meta.hostPlayerId)
+            : (state.isPinHost || (!p.isAdmin && p.id !== state.room.meta.hostPlayerId))
               ? `<button type="button" class="btn btn-sm ${state.actingPlayerId === p.id ? "btn-gold" : "btn-secondary"}" data-action="switch-player" data-player-id="${escapeHtml(String(p.id))}">
                    ${state.actingPlayerId === p.id ? "Aktiv" : "Als spielen"}
                  </button>`
               : ""}
         </div>
         <div class="row-wrap mt-2">
-          <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(String(p.id))}">Bereinigen</button>
+          ${canManageAdminTarget ? `<button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(String(p.id))}">Bereinigen</button>` : ""}
           ${state.isPinHost && p.id !== state.playerId
             ? `<button type="button" class="btn btn-sm ${p.isAdmin ? "btn-danger" : "btn-gold"}" data-action="toggle-player-admin" data-player-id="${escapeHtml(String(p.id))}" data-grant="${p.isAdmin ? "0" : "1"}">${p.isAdmin ? "Admin nehmen" : "Admin geben"}</button>`
             : ""}
-          ${settings.dresscodeEnabled ? `
+          ${settings.dresscodeEnabled && canManageStatus ? `
             <button type="button" class="btn btn-sm ${p.dresscodeBonus ? "btn-primary" : "btn-secondary"}" data-action="toggle-dresscode" data-player-id="${escapeHtml(String(p.id))}">
               Dresscode ${p.dresscodeBonus ? "✓ (−1)" : "−1"}
             </button>` : ""}
@@ -4612,7 +4861,7 @@ function renderRulesTab() {
                 </div>
                 <div class="row-wrap mt-2">
                   <button type="button" class="btn btn-sm btn-primary" data-action="restore-player" data-player-id="${escapeHtml(String(p.id))}">Zurückholen</button>
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(String(p.id))}">Bereinigen</button>
+                  ${(state.isPinHost || (!p.isAdmin && p.id !== state.room.meta.hostPlayerId)) ? `<button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(String(p.id))}">Bereinigen</button>` : ""}
                 </div>
               </div>
             `).join("")}
@@ -4675,6 +4924,8 @@ function runMapLocate({ silent = false } = {}) {
 }
 
 function bindEvents() {
+  window.addEventListener("resize", updateMiniFeedStickyOffset);
+  window.addEventListener("orientationchange", updateMiniFeedStickyOffset);
   $$("[data-auth-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.authTab;
@@ -4750,7 +5001,7 @@ function bindEvents() {
         console.error("Gerätewechsel-Anfrage konnte nicht verarbeitet werden:", error);
         showToast("Anfrage konnte nicht gesendet werden.", "error");
       } finally {
-        if (!loadPendingRejoin()) renderRejoinJoinUI();
+        if (!loadPendingRejoin() && !activePendingRejoin && !rejoinPendingActive) renderRejoinJoinUI();
       }
       return;
     }
@@ -4982,23 +5233,27 @@ function bindEvents() {
       return;
     }
     if (action === "court-close-resolved") {
-      state.courtOpenManual = false;
       const cid = state.room?.court?.activeCase?.caseId;
-      if (cid) state.dismissedCaseId = cid;
-      if (state.isHost && cid) {
-        const cleared = await clearActiveCourtCase(cid);
-        if (!cleared) showToast("Der Gerichts-Fall wurde inzwischen geändert.", "error");
-      }
-      hideCourtOverlay();
+      await runSafeAction(el, async () => {
+        if (state.isHost && cid) {
+          const cleared = await clearActiveCourtCase(cid);
+          if (!cleared) {
+            showToast("Der Gerichts-Fall wurde inzwischen geändert.", "error");
+            return false;
+          }
+        }
+        state.courtOpenManual = false;
+        if (cid) state.dismissedCaseId = cid;
+        hideCourtOverlay();
+      }, "Gerichts-Fall konnte nicht geschlossen werden.");
       return;
     }
     if (action === "court-history-toggle" && state.isHost) {
-      try {
-        await toggleHistoryEntryUndo(el.dataset.historyId, el.dataset.shouldUndo === "true");
-      } catch (error) {
-        console.error("Gerichts-Undo/Redo fehlgeschlagen:", error);
-        showToast("Undo/Redo konnte nicht gespeichert werden.", "error");
-      }
+      await runSafeAction(
+        el,
+        () => toggleHistoryEntryUndo(el.dataset.historyId, el.dataset.shouldUndo === "true"),
+        "Undo/Redo konnte nicht gespeichert werden."
+      );
       return;
     }
     if (action === "toggle-all-history") {
@@ -5075,7 +5330,10 @@ function bindEvents() {
     if (action === "add-test-holes") {
       return runSafeAction(el, () => addTestHoles(), "Test-Löcher konnten nicht angelegt werden.");
     }
-    if (action === "delete-hole") return deleteHole(el.dataset.holeId);
+    if (action === "delete-hole") {
+      const holeId = el.dataset.holeId;
+      return runSafeAction(el, () => deleteHole(holeId), "Loch konnte nicht gelöscht werden.");
+    }
     if (action === "toggle-hole") {
       const hid = el.dataset.holeId;
       if (state.expandedHoleId === hid) {
@@ -5119,12 +5377,17 @@ function bindEvents() {
       const hid = el.dataset.holeId;
       const skipped = el.dataset.skipped === "1";
       const sips = Number(el.dataset.sips) || 0;
-      const saved = await lockScore(hid, { actualSips: sips, skipped });
-      if (saved) closeModal();
+      const savePromise = runSafeAction(el, () => lockScore(hid, { actualSips: sips, skipped }), "Score konnte nicht gespeichert werden.");
+      if (state.online === false) {
+        closeModal();
+        void savePromise;
+      } else if (await savePromise) closeModal();
       return;
     }
 
-    if (action === "force-eval-hole") return evaluateHoleIfReady(el.dataset.holeId, true);
+    if (action === "force-eval-hole") {
+      return runSafeAction(el, () => evaluateHoleIfReady(el.dataset.holeId, true), "Loch konnte nicht ausgewertet werden.");
+    }
     if (action === "admin-edit-score" && state.isHost) {
       return openAdminEditScoreModal(el.dataset.holeId, el.dataset.playerId);
     }
@@ -5188,6 +5451,10 @@ function bindEvents() {
       return setPlayerAdmin(el.dataset.playerId, el.dataset.grant === "1");
     }
     if (action === "open-player-cleanup" && state.isHost) {
+      const target = state.room?.players?.[el.dataset.playerId];
+      if (!state.isPinHost && (el.dataset.playerId === state.room?.meta?.hostPlayerId || target?.isAdmin)) {
+        return showToast("Co-Admins dürfen Haupt-Host oder andere Admins nicht bereinigen.", "error");
+      }
       return openPlayerCleanupModal(el.dataset.playerId);
     }
     if (action === "restore-player" && state.isHost) {
@@ -5214,8 +5481,9 @@ function bindEvents() {
     }
     if (action === "switch-player" && state.isHost) {
       const targetId = el.dataset.playerId;
-      if (!state.isPinHost && targetId === state.room?.meta?.hostPlayerId) {
-        return showToast("Co-Admins dürfen nicht zum Haupt-Host wechseln.", "error");
+      const targetPlayer = state.room?.players?.[targetId];
+      if (!state.isPinHost && (targetId === state.room?.meta?.hostPlayerId || targetPlayer?.isAdmin)) {
+        return showToast("Co-Admins dürfen nicht zum Haupt-Host oder zu anderen Admins wechseln.", "error");
       }
       if (!state.room?.players?.[targetId] || state.room.players[targetId].removed) return;
       state.actingPlayerId = state.actingPlayerId === targetId ? null : targetId;
@@ -5230,10 +5498,14 @@ function bindEvents() {
     if (action === "toggle-dresscode" && state.isHost) {
       const pid = el.dataset.playerId;
       const p = state.room.players?.[pid];
-      if (!p) return;
+      if (!p || !canManagePlayerStatus(pid)) {
+        return showToast("Co-Admins dürfen den Haupt-Host oder andere Admins nicht ändern.", "error");
+      }
       const next = !p.dresscodeBonus;
-      await fb.update(roomRef(`players/${pid}`), { dresscodeBonus: next });
-      await addFeed("admin", `Dresscode-Bonus (−1) für ${p.name}: ${next ? "aktiviert" : "entfernt"}.`, true);
+      await runSafeAction(el, async () => {
+        await fb.update(roomRef(`players/${pid}`), { dresscodeBonus: next });
+        await addFeedAfterCommit("admin", `Dresscode-Bonus (−1) für ${p.name}: ${next ? "aktiviert" : "entfernt"}.`, true);
+      }, "Dresscode-Bonus konnte nicht geändert werden.");
       return;
     }
     if (action === "toggle-pause" && state.isHost) {
@@ -5268,7 +5540,13 @@ function bindEvents() {
         return;
       }
       await runSafeAction(el, async () => {
-        await fb.update(roomRef(`players/${pid}`), { removed: true, paused: true, isAdmin: false });
+        await fb.update(roomRef(`players/${pid}`), {
+          removed: true,
+          paused: true,
+          isAdmin: false,
+          backupToken: null,
+          activeDeviceToken: null
+        });
         if (state.actingPlayerId === pid) state.actingPlayerId = null;
         await addFeed("admin", `${p.name} wurde vom Host entfernt.`, true);
       }, "Spieler konnte nicht entfernt werden.");
@@ -5294,8 +5572,16 @@ function bindEvents() {
     }
     if (t.dataset.setting === "fifoMaxRules") {
       const newLimit = Number(t.value);
-      const oldLimit = Number(state.room?.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules);
-      const currentActive = getActiveFifoList();
+      let latestRoom;
+      try {
+        latestRoom = (await fb.get(roomRef())).val();
+      } catch (error) {
+        t.value = String(state.room?.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules);
+        showToast("Aktive FIFO-Regeln konnten nicht geprüft werden.", "error");
+        return;
+      }
+      const oldLimit = Number(latestRoom?.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules);
+      const currentActive = Array.isArray(latestRoom?.fifo?.active) ? latestRoom.fifo.active.filter(Boolean) : [];
       if (currentActive.length > newLimit) {
         const dropCount = currentActive.length - newLimit;
         const confirmed = await confirmAction({
@@ -5314,22 +5600,39 @@ function bindEvents() {
           showToast("Admin-Rechte fehlen.", "error");
           return;
         }
-        const trimmed = newLimit === 0 ? [] : currentActive.slice(-newLimit);
+        let removedCount = 0;
+        let rulesChanged = false;
+        const confirmedRuleIds = currentActive.map((rule) => rule.uid);
         const saved = await runSafeAction(t, async () => {
-          await fb.update(roomRef(), {
-            "settings/fifoMaxRules": newLimit,
-            "fifo/active": trimmed
+          const tx = await fb.runTransaction(roomRef(), (curr) => {
+            if (!curr) return curr;
+            const activeRules = Array.isArray(curr.fifo?.active) ? curr.fifo.active.filter(Boolean) : [];
+            if (activeRules.map((rule) => rule.uid).join("|") !== confirmedRuleIds.join("|")) {
+              rulesChanged = true;
+              return;
+            }
+            if (activeRules.length > newLimit) {
+              removedCount = activeRules.length - newLimit;
+              curr.fifo = curr.fifo || {};
+              curr.fifo.active = newLimit === 0 ? [] : activeRules.slice(-newLimit);
+            }
+            curr.settings = curr.settings || {};
+            curr.settings.fifoMaxRules = newLimit;
+            return curr;
           });
-          await addFeed("admin", `FIFO-Regel-Limit auf ${newLimit} gesenkt (${dropCount} älteste entfernt).`, true);
+          if (!tx.committed) throw new Error(
+            rulesChanged ? "FIFO-Regeln wurden inzwischen geändert. Bitte erneut versuchen." : "FIFO-Einstellung konnte nicht gespeichert werden."
+          );
         }, "FIFO-Einstellung konnte nicht gespeichert werden.");
         if (!saved) t.value = String(oldLimit);
+        else await addFeedAfterCommit("admin", `FIFO-Regel-Limit auf ${newLimit} gesenkt (${removedCount} älteste entfernt).`, true);
         return;
       }
       const saved = await runSafeAction(t, async () => {
         await fb.update(roomRef("settings"), { fifoMaxRules: newLimit });
-        await addFeed("admin", `FIFO-Regel-Limit geändert auf: ${newLimit}.`, true);
       }, "FIFO-Einstellung konnte nicht gespeichert werden.");
       if (!saved) t.value = String(oldLimit);
+      else await addFeedAfterCommit("admin", `FIFO-Regel-Limit geändert auf: ${newLimit}.`, true);
       return;
     }
     if (t.dataset.setting === "petzMode") {
@@ -5341,9 +5644,9 @@ function bindEvents() {
       const newValue = t.value;
       const saved = await runSafeAction(t, async () => {
         await fb.update(roomRef("settings"), { petzMode: newValue });
-        await addFeed("admin", `Petz-Modus geändert auf: ${newValue}.`, true);
       }, "Petz-Einstellung konnte nicht gespeichert werden.");
       if (!saved) t.value = oldValue;
+      else await addFeedAfterCommit("admin", `Petz-Modus geändert auf: ${newValue}.`, true);
       return;
     }
     if (t.dataset.settingToggle) {
@@ -5356,9 +5659,9 @@ function bindEvents() {
       const newValue = Boolean(t.checked);
       const saved = await runSafeAction(t, async () => {
         await fb.update(roomRef("settings"), { [key]: newValue });
-        await addFeed("admin", `Einstellung ${key}: ${newValue ? "an" : "aus"}.`, true);
       }, "Einstellung konnte nicht gespeichert werden.");
       if (!saved) t.checked = oldValue;
+      else await addFeedAfterCommit("admin", `Einstellung ${key}: ${newValue ? "an" : "aus"}.`, true);
       return;
     }
     if (t.id === "toggle-route-lock") {
@@ -5370,9 +5673,9 @@ function bindEvents() {
       const newValue = Boolean(t.checked);
       const saved = await runSafeAction(t, async () => {
         await fb.update(roomRef("meta"), { routeLocked: newValue });
-        await addFeed("admin", `Route ${newValue ? "gesperrt" : "entsperrt"}.`, true);
       }, "Routenstatus konnte nicht gespeichert werden.");
       if (!saved) t.checked = oldValue;
+      else await addFeedAfterCommit("admin", `Route ${newValue ? "gesperrt" : "entsperrt"}.`, true);
       if (saved && newValue) {
         state.pinMode = null;
         setLeafletPinningClass(false);
@@ -5415,31 +5718,47 @@ async function boot() {
       return;
     }
     try {
-      const pSnap = await fb.get(fb.ref(fb.db, `rooms/${urlRoom}/players/${urlPlayer}`));
-      const player = pSnap.val();
-      if (player?.removed) {
+      const roomSnap = await fb.get(fb.ref(fb.db, `rooms/${urlRoom}`));
+      const room = roomSnap.val();
+      const roomMeta = room?.meta;
+      const player = room?.players?.[urlPlayer];
+      const tokenIsValid = Boolean(player && urlToken && player.backupToken && player.backupToken === urlToken);
+      if (!roomMeta || !tokenIsValid) {
+        await redirectBackupLinkToRejoin(urlRoom, urlPlayer);
+        return;
+      }
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete("player");
+      cleanUrl.searchParams.delete("token");
+      window.history.replaceState({}, "", `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+      if (player.removed) {
         setAuthError("Dieses Spielerprofil wurde entfernt. Bitte den Host um Wiederherstellung bitten.");
         return;
       }
-      if (player && urlToken && player.backupToken && player.backupToken === urlToken) {
-        const metaSnap = await fb.get(fb.ref(fb.db, `rooms/${urlRoom}/meta`));
-        const roomMeta = metaSnap.val();
-        if (!roomMeta) {
-          showToast("Der Raum wurde nicht gefunden.", "error");
-          return;
-        }
-        await fb.update(fb.ref(fb.db, `rooms/${urlRoom}/players/${urlPlayer}`), {
-          activeDeviceToken: getDeviceToken()
-        });
-        state.playerId = urlPlayer;
-        state.isPinHost = false;
-        state.backupLinkSession = urlPlayer === roomMeta.hostPlayerId;
-        syncHostStatus({ announce: false });
-        await subscribeRoom(urlRoom);
-        window.history.replaceState({}, "", window.location.pathname);
-        showToast("Profil per Backup-Link wiederhergestellt", "success");
+      if (urlPlayer === roomMeta.hostPlayerId) {
+        $("#host-code").value = urlRoom;
+        $("[data-auth-tab='host']")?.click();
+        showToast("Backup-Link des Haupt-Hosts: Bitte mit der Admin-PIN anmelden.", "error");
         return;
       }
+      if (player.isAdmin) {
+        await redirectBackupLinkToRejoin(
+          urlRoom,
+          urlPlayer,
+          "Co-Admin-Gerätewechsel bitte über eine Freigabe oder die Admin-PIN durchführen."
+        );
+        return;
+      }
+      await fb.update(fb.ref(fb.db, `rooms/${urlRoom}/players/${urlPlayer}`), {
+        activeDeviceToken: getDeviceToken()
+      });
+      state.playerId = urlPlayer;
+      state.isPinHost = false;
+      state.backupLinkSession = true;
+      syncHostStatus({ announce: false });
+      await subscribeRoom(urlRoom);
+      showToast("Profil per Backup-Link wiederhergestellt", "success");
+      return;
     } catch (error) {
       console.error("Backup-Link konnte nicht geprüft werden:", error);
       showToast("Backup-Link konnte nicht geprüft werden. Verbindung prüfen.", "error");
@@ -5455,7 +5774,7 @@ async function boot() {
   if (session?.roomCode && session?.playerId) {
     state.playerId = session.playerId;
     state.isPinHost = false;
-    state.backupLinkSession = false;
+    state.backupLinkSession = Boolean(session.backupLinkSession);
     syncHostStatus({ announce: false });
     try {
       await subscribeRoom(session.roomCode);
