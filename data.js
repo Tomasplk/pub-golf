@@ -121,6 +121,73 @@ export const BASIC_RULES = [
   }
 ];
 
+export const WHEEL_VIOLATION_PRESETS = [
+  {
+    id: "rule_speech",
+    label: "Sprach- / Wortregel verletzt",
+    hint: "z. B. Ja/Nein, Zahlen, Namen oder Tabu-Wort",
+    kind: "wheel"
+  },
+  {
+    id: "drink_etiquette",
+    label: "Trink- / Etikette-Verstoß",
+    hint: "z. B. falsche Hand, Finger, Bierdeckel, Augenkontakt",
+    kind: "wheel"
+  },
+  {
+    id: "reaction_missed",
+    label: "Reaktion verpennt",
+    hint: "z. B. Letzter beim Daumen-Master, Nicken vergessen",
+    kind: "wheel"
+  },
+  {
+    id: "behavior_conduct",
+    label: "Verhaltensverstoß",
+    hint: "z. B. Handy am Tisch, Fluchen, Ellenbogen",
+    kind: "wheel"
+  },
+  {
+    id: "witness_proof",
+    label: "Zeugen- / Beweis-Verstoß",
+    hint: "Schluck oder Regel ohne Zeugen",
+    kind: "wheel"
+  },
+  {
+    id: "other_wheel",
+    label: "Sonstiger Verstoß (Glücksrad)…",
+    hint: "Kurzen Grund eingeben",
+    kind: "wheel",
+    requiresNote: true
+  }
+];
+
+export const FIXED_PENALTIES = [
+  { id: "spill", label: "Verschütten", points: 1, handicap: 0, kind: "fixed" },
+  { id: "toilet_unallowed", label: "Klo-Pause (unerlaubt)", points: 1, handicap: 0, kind: "fixed" },
+  { id: "late_hole", label: "Zu spät am Loch", points: 1, handicap: 0, kind: "fixed" }
+];
+
+export const HOLE_CATEGORY_DEFAULTS = {
+  Mini: { par: 2, cap: 2 },
+  Normal: { par: 3, cap: 3 },
+  "Groß": { par: 4, cap: 4 },
+  Shot: { par: 1, cap: 2 }
+};
+
+export const DRINK_PRESETS = [
+  "Helles 0,5l",
+  "Weißbier 0,5l",
+  "Pils 0,33l",
+  "Radler 0,5l",
+  "Aperol Spritz",
+  "Hugo",
+  "Gin Tonic",
+  "Vodka Lemon",
+  "Mexikaner",
+  "Pfeffi",
+  "Lillet Wild Berry"
+];
+
 export const TEST_HOLES = [
   { name: "Clubhaus Bar", drinkCategory: "normal", par: 3, deckel: 3 },
   { name: "Grüner Platz", drinkCategory: "gross", par: 4, deckel: 4 },
@@ -475,6 +542,7 @@ export function createEmptyBuckets() {
     activeThisHole: {
       cardHandicap: 0,
       wheelHandicap: 0,
+      wheelHandicapHistoryIds: [],
       cardBlocked: false,
       getraenkDiktator: null,
       soloFluch: null,
@@ -484,13 +552,15 @@ export function createEmptyBuckets() {
     pendingNextHole: {
       cardHandicap: 0,
       wheelHandicap: 0,
+      wheelHandicapHistoryIds: [],
       cardBlocked: false,
       getraenkDiktator: null,
       soloFluch: null,
       windschattenFrom: null
     },
     pendingAfterNext: {
-      wheelHandicap: 0
+      wheelHandicap: 0,
+      wheelHandicapHistoryIds: []
     }
   };
 }
@@ -543,11 +613,20 @@ export function computeShiftedBuckets(player) {
   const afterWheelRaw = (Number(oldAfter.wheelHandicap) || 0) + wheelOverflowFromNext;
   const pendingWheel = Math.min(1, afterWheelRaw);
   const pendingAfterWheel = Math.max(0, afterWheelRaw - 1);
+  const nextHistoryIds = Array.isArray(oldNext.wheelHandicapHistoryIds) ? oldNext.wheelHandicapHistoryIds : [];
+  const previousAfterHistoryIds = Array.isArray(oldAfter.wheelHandicapHistoryIds) ? oldAfter.wheelHandicapHistoryIds : [];
+  const activeHistoryIds = nextHistoryIds.slice(0, activeWheel);
+  const overflowHistoryIds = nextHistoryIds.slice(activeWheel);
+  const afterHistoryIds = [
+    ...previousAfterHistoryIds,
+    ...overflowHistoryIds
+  ];
 
   return {
     activeThisHole: {
       cardHandicap: Number(oldNext.cardHandicap) || 0,
       wheelHandicap: activeWheel,
+      wheelHandicapHistoryIds: activeHistoryIds,
       cardBlocked: Boolean(oldNext.cardBlocked),
       getraenkDiktator: oldNext.getraenkDiktator || null,
       soloFluch: oldNext.soloFluch || null,
@@ -557,13 +636,15 @@ export function computeShiftedBuckets(player) {
     pendingNextHole: {
       cardHandicap: 0,
       wheelHandicap: pendingWheel,
+      wheelHandicapHistoryIds: afterHistoryIds.slice(0, pendingWheel),
       cardBlocked: false,
       getraenkDiktator: null,
       soloFluch: null,
       windschattenFrom: null
     },
     pendingAfterNext: {
-      wheelHandicap: pendingAfterWheel
+      wheelHandicap: pendingAfterWheel,
+      wheelHandicapHistoryIds: afterHistoryIds.slice(pendingWheel)
     }
   };
 }
@@ -636,44 +717,206 @@ export function escapeHtml(str) {
 export function getSortedHoles(room) {
   const map = room?.holes || {};
   return Object.entries(map)
-    .map(([id, data]) => ({ id, ...data }))
-    .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
+    .map(([id, data]) => ({ id, ...(data || {}) }))
+    .sort((a, b) => (a.number ?? a.order ?? 999) - (b.number ?? b.order ?? 999));
+}
+
+export function computePlayerScoreBreakdown(room, playerId) {
+  const holes = getSortedHoles(room);
+  const player = room?.players?.[playerId] || {};
+  const historyRaw = room?.court?.history || room?.courtHistory || {};
+  const playerHistory = Object.entries(historyRaw)
+    .map(([id, entry]) => ({ id, ...(entry || {}) }))
+    .filter((entry) => (entry.accusedId || entry.playerId) === playerId)
+    .sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  const historyById = new Map(playerHistory.map((entry) => [entry.id, entry]));
+  const activeHistory = playerHistory.filter((entry) => !entry.undone);
+  const lockedScores = holes
+    .map((hole) => hole.scores?.[playerId] ?? room?.scores?.[hole.id]?.[playerId])
+    .filter((entry) => entry && typeof entry === "object" && entry.locked !== false);
+  const appliedHandicapIds = new Set(
+    lockedScores.flatMap((entry) => entry.wheelHandicapHistoryIds || [])
+  );
+
+  const holeItems = [];
+  let holePoints = 0;
+  for (const hole of holes) {
+    const entry = hole.scores?.[playerId] ?? room?.scores?.[hole.id]?.[playerId] ?? null;
+    const number = hole.number ?? hole.order ?? 0;
+    if (entry == null || (typeof entry === "object" && entry.locked === false)) {
+      holeItems.push({
+        holeId: hole.id,
+        number,
+        name: hole.name || "Loch",
+        status: "open",
+        points: null,
+        detail: "offen"
+      });
+      continue;
+    }
+
+    const par = Number(hole.par ?? 0);
+    let points = 0;
+    let detail = "";
+    let preloadApplied = Number(entry?.preloadApplied) || 0;
+    if (typeof entry === "number") {
+      points = entry;
+      detail = points > 0 ? `+${points}` : `${points}`;
+    } else if (entry.effectiveScore != null) {
+      points = Number(entry.effectiveScore) || 0;
+      detail = entry.skipped
+        ? `Skip (${formatScore(points)})`
+        : `${entry.actualSips != null ? `${entry.actualSips} Schluck → ` : ""}${formatScore(points)}`;
+
+      const undoneAppliedHandicaps = (entry.wheelHandicapHistoryIds || [])
+        .filter((id) => !historyById.has(id) || historyById.get(id).undone).length;
+      if (
+        undoneAppliedHandicaps > 0 &&
+        !entry.skipped &&
+        !entry.fullSpill &&
+        !entry.deliberateSpill
+      ) {
+        preloadApplied = Math.max(0, preloadApplied - undoneAppliedHandicaps);
+        points = calcHoleDrinkScore({
+          actualSips: entry.actualSips,
+          preloadApplied,
+          par: hole.par,
+          deckel: hole.deckel,
+          drinkCategory: hole.drinkCategory,
+          hasGegenwind: Boolean(entry.hasGegenwind)
+        });
+        detail = `${entry.actualSips ?? "?"} Schluck → ${formatScore(points)}`;
+      }
+    } else if (entry.skipped) {
+      points = Number(entry.points ?? entry.score ?? 0);
+      detail = `Skip (${formatScore(points)})`;
+    } else if (entry.points != null) {
+      points = Number(entry.points) || 0;
+      const sips = entry.sips != null ? `${entry.sips} Schluck → ` : "";
+      detail = `${sips}${formatScore(points)}`;
+    } else if (entry.score != null) {
+      points = Number(entry.score) || 0;
+      detail = formatScore(points);
+    } else if (entry.sips != null) {
+      points = Number(entry.sips) - par;
+      detail = `${entry.sips} Schluck (Par ${par})`;
+    }
+
+    holePoints += points;
+    holeItems.push({
+      holeId: hole.id,
+      number,
+      name: hole.name || "Loch",
+      status: "done",
+      points,
+      preloadApplied,
+      detail
+    });
+  }
+
+  const penaltyItems = [];
+  const handicapItems = [];
+  let penaltyPoints = 0;
+  for (const entry of playerHistory) {
+    const undone = Boolean(entry.undone);
+    const directPoints = Number(entry.penaltyPointsAdded ?? entry.points ?? 0) || 0;
+    const handicap = Number(
+      entry.wheelHandicapAdded ??
+      entry.handicap ??
+      (entry.type === "handicap" || entry.outcomeType === "handicap" || entry.outcome === "handicap" ? 1 : 0)
+    ) || 0;
+
+    if (directPoints !== 0) {
+      if (!undone) penaltyPoints += directPoints;
+      penaltyItems.push({
+        id: entry.id,
+        label: entry.reason || entry.title || entry.label || "Strafe",
+        points: undone ? 0 : directPoints,
+        originalPoints: directPoints,
+        undone,
+        kind: entry.kind || entry.resolutionType || "court",
+        ts: entry.ts || 0
+      });
+    }
+
+    if (handicap !== 0) {
+      handicapItems.push({
+        id: entry.id,
+        label: `Handicap: ${entry.reason || entry.label || "Gerichtsurteil"}`,
+        points: 0,
+        originalPoints: handicap,
+        undone,
+        status: undone ? "undone" : appliedHandicapIds.has(entry.id) ? "in-hole-score" : "pending",
+        ts: entry.ts || 0
+      });
+    }
+  }
+
+  const settings = { ...DEFAULT_SETTINGS, ...(room?.settings || {}) };
+  const bonusItems = [];
+  let bonusPoints = -(Number(player.bonusTotal) || 0);
+  if (player.bonusTotal) {
+    bonusItems.push({ label: "Weitere Boni", points: -Number(player.bonusTotal) });
+  }
+  if (settings.dresscodeEnabled && player.dresscodeBonus) {
+    bonusPoints -= 1;
+    bonusItems.push({ label: "Dresscode-Bonus", points: -1 });
+  }
+
+  // Wheel-Handicaps wirken über den Lochscore und werden nicht doppelt addiert.
+  const handicapPoints = 0;
+  const courtCount = activeHistory.length;
+  const total = holePoints + penaltyPoints + handicapPoints + bonusPoints;
+  return {
+    playerId,
+    playerName: player.name || "Spieler",
+    holeItems,
+    penaltyItems,
+    handicapItems,
+    bonusItems,
+    holePoints,
+    penaltyPoints,
+    handicapPoints,
+    bonusPoints,
+    courtCount,
+    total
+  };
 }
 
 export function computeStandings(room) {
-  const settings = { ...DEFAULT_SETTINGS, ...(room?.settings || {}) };
   const holes = getSortedHoles(room);
   const playersMap = room?.players || {};
 
   const rows = Object.entries(playersMap)
-    .map(([id, p]) => ({ id, ...p }))
+    .map(([id, p]) => ({ id, ...(p || {}) }))
     .filter((p) => !p.removed)
     .map((p) => {
-      let holesScore = 0;
+      const breakdown = computePlayerScoreBreakdown(room, p.id);
       let lockedCount = 0;
       let holeInOnes = 0;
       for (const h of holes) {
         const sc = h.scores?.[p.id];
         if (sc?.locked) {
-          holesScore += Number(sc.effectiveScore) || 0;
           lockedCount += 1;
-          if (!sc.skipped && !sc.fullSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(sc.preloadApplied) || 0) === 0) {
+          const scoreItem = breakdown.holeItems.find((item) => item.holeId === h.id);
+          const preloadApplied = scoreItem?.preloadApplied ?? sc.preloadApplied;
+          if (!sc.skipped && !sc.fullSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(preloadApplied) || 0) === 0) {
             holeInOnes += 1;
           }
         }
       }
-      const penalties = Number(p.penaltiesTotal) || 0;
-      const dresscode = settings.dresscodeEnabled && p.dresscodeBonus ? 1 : 0;
-      const bonus = (Number(p.bonusTotal) || 0) + dresscode;
-      const totalScore = holesScore + penalties - bonus;
       return {
         ...p,
-        holesScore,
+        ...breakdown,
+        holesScore: breakdown.holePoints,
         lockedCount,
         holeInOnes,
-        totalBonus: bonus,
-        dresscodeApplied: dresscode === 1,
-        totalScore
+        penaltiesTotal: breakdown.penaltyPoints,
+        courtCount: breakdown.courtCount,
+        bonusTotal: -breakdown.bonusPoints,
+        totalBonus: -breakdown.bonusPoints,
+        dresscodeApplied: breakdown.bonusItems.some((item) => item.label === "Dresscode-Bonus"),
+        totalScore: breakdown.total
       };
     });
 

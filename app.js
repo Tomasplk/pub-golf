@@ -8,6 +8,8 @@ import {
   DEFAULT_SETTINGS,
   DRINK_CATEGORIES,
   DRINK_ORDER,
+  HOLE_CATEGORY_DEFAULTS,
+  DRINK_PRESETS,
   BASIC_RULES,
   TEST_HOLES,
   FIFO_RULES,
@@ -36,7 +38,8 @@ import {
   getInitials,
   escapeHtml,
   getSortedHoles,
-  computeStandings
+  computeStandings,
+  computePlayerScoreBreakdown
 } from "./data.js";
 
 import {
@@ -52,7 +55,11 @@ import {
   pickRandomTabuWords,
   getFifoCategoryLabel,
   buildWheelSvg,
-  computeWheelSpinTarget
+  computeWheelSpinTarget,
+  confirmAction,
+  openPlayerPickerModal,
+  openReportViolationModal,
+  openFixedPenaltyModal
 } from "./features.js";
 
 /* =========================================================
@@ -63,6 +70,7 @@ const LS_HOST_ROOMS = "pg_host_rooms_v1";
 const LS_DRAFTS = "pg_drafts_v1";
 const LS_TAB = "pg_last_tab_v1";
 const LS_MAP_MODE = "pg_map_mode_v1";
+let liveFeedFilter = "game";
 
 /* =========================================================
    APP STATE
@@ -166,6 +174,12 @@ function getActivePlayerEntries() {
     .map(([id, p]) => ({ id, ...p }));
 }
 
+function getRoomPlayersArray() {
+  return Object.entries(state.room?.players || {})
+    .map(([id, player]) => ({ ...(player || {}), id }))
+    .filter((player) => !player.removed);
+}
+
 function getLatestRuleChooserId() {
   const holes = getSortedHoles(state.room).filter((h) => h.evaluated && h.bossId);
   if (holes.length > 0) {
@@ -260,6 +274,22 @@ function closeModal() {
   root.classList.add("hidden");
   root.setAttribute("aria-hidden", "true");
   root.innerHTML = "";
+}
+
+function getCourtModalDependencies() {
+  return {
+    state,
+    getRoomPlayersArray: () => Object.entries(state.room?.players || {})
+      .map(([id, player]) => ({ id, ...(player || {}) })),
+    openModal,
+    closeModal,
+    hasActiveYellowCard: (playerId) => Boolean(state.room?.players?.[playerId]?.yellowCard),
+    bookCourtHistoryEntry,
+    triggerWheelCourtCase: ({ targetId, reason, kind }) => {
+      if (kind !== "wheel") throw new Error("Nur Glücksrad-Verstöße dürfen einen Gerichts-Fall auslösen.");
+      return createCourtCase({ accusedId: targetId, reason });
+    }
+  };
 }
 
 /* =========================================================
@@ -613,20 +643,35 @@ async function handleHostPinLogin(e) {
 /* =========================================================
    LÖCHER, PINNING, CHECK-IN, SCORES & 3-BUCKET-SHIFT
 ========================================================= */
-async function addHole({ name, drinkCategory, par, deckel, isExtra = false, lat = null, lng = null }) {
+async function addHole({
+  name,
+  drinkCategory,
+  category = null,
+  drink = "",
+  drinkAlt = "",
+  par,
+  deckel,
+  isExtra = false,
+  lat = null,
+  lng = null
+}) {
   const holes = getSortedHoles(state.room);
   const nextOrder = holes.length + 1;
   const meta = getDrinkMeta(drinkCategory);
-  const finalPar = meta.parEditable ? Math.max(1, Number(par) || meta.par) : meta.par;
-  const finalDeckel = meta.deckelEditable ? Math.max(1, Number(deckel) || meta.deckel) : meta.deckel;
+  const finalPar = Math.min(15, Math.max(1, Number(par) || meta.par));
+  const finalDeckel = Math.min(15, Math.max(1, Number(deckel) || meta.deckel));
   const id = generateId("h");
 
   const payload = {
     order: nextOrder,
     name: name.trim(),
+    category: category || meta.label,
+    drink: String(drink || "").trim(),
+    drinkAlt: String(drinkAlt || "").trim(),
     drinkCategory,
     par: finalPar,
     deckel: finalDeckel,
+    cap: finalDeckel,
     isExtra: Boolean(isExtra),
     started: false,
     evaluated: false,
@@ -666,9 +711,13 @@ async function addTestHoles() {
     updates[`holes/${id}`] = {
       order: existing.length + idx + 1,
       name: t.name,
+      category: getDrinkMeta(t.drinkCategory).label,
+      drink: "",
+      drinkAlt: "",
       drinkCategory: t.drinkCategory,
       par: t.par,
       deckel: t.deckel,
+      cap: t.deckel,
       isExtra: false,
       started: false,
       evaluated: false,
@@ -746,6 +795,8 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
   await fb.set(roomRef(`holes/${holeId}/scores/${pid}`), {
     actualSips: finalSips,
     preloadApplied: preload,
+    wheelHandicapHistoryIds: skipped ? [] : [...(p.activeThisHole?.wheelHandicapHistoryIds || [])],
+    hasGegenwind,
     skipped: Boolean(skipped),
     fullSpill: false,
     deliberateSpill: false,
@@ -767,6 +818,19 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
 }
 
 async function evaluateHoleIfReady(holeId, force = false) {
+  if (force) {
+    const hole = state.room?.holes?.[holeId];
+    if (!hole) return;
+    const confirmed = await confirmAction({
+      title: `Loch ${hole.order} auswerten?`,
+      message: "Die Auswertung legt Loch-Boss und Kronen für alle Mitspieler fest.",
+      confirmText: "Loch auswerten",
+      cancelText: "Abbrechen",
+      danger: true
+    });
+    if (!confirmed) return;
+  }
+
   const latestSnap = await fb.get(roomRef());
   const latest = latestSnap.val();
   const h = latest?.holes?.[holeId];
@@ -874,6 +938,10 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
   await fb.update(roomRef(`holes/${holeId}/scores/${targetPid}`), {
     actualSips: finalSips,
     preloadApplied: preload,
+    wheelHandicapHistoryIds: skipped || deliberateSpill || fullSpill
+      ? []
+      : [...(h.scores?.[targetPid]?.wheelHandicapHistoryIds || [])],
+    hasGegenwind: Boolean(h.scores?.[targetPid]?.hasGegenwind),
     skipped: Boolean(skipped),
     fullSpill: Boolean(fullSpill),
     deliberateSpill: Boolean(deliberateSpill),
@@ -969,6 +1037,18 @@ async function skipHoleRuleStep(holeId) {
 }
 
 async function removeFifoRule(uid) {
+  const activeRule = getActiveFifoList().find((item) => item.uid === uid);
+  if (!activeRule) return;
+  const title = getFifoRule(activeRule.ruleId)?.title || "Zusatzregel";
+  const confirmed = await confirmAction({
+    title: "Regel entfernen?",
+    message: `„${title}“ wirklich aus dem aktiven Regelboard entfernen?`,
+    confirmText: "Regel entfernen",
+    cancelText: "Abbrechen",
+    danger: true
+  });
+  if (!confirmed) return;
+
   let removedTitle = "";
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
     const list = Array.isArray(curr) ? curr.filter(Boolean) : [];
@@ -1043,6 +1123,7 @@ async function createCourtCase({ accusedId, reason }) {
   await fb.set(roomRef("court/activeCase"), {
     caseId,
     status: "pending",
+    kind: "wheel",
     accusedId,
     accuserId,
     reason: reason.trim() || "Regelverstoß",
@@ -1052,6 +1133,68 @@ async function createCourtCase({ accusedId, reason }) {
   state.courtOpenManual = true;
   state.dismissedCaseId = null;
   await addFeed("court", `🚨 ${accuser.name} hat ${accused.name} gepetzt (${reason.trim() || "Regelverstoß"}).`);
+}
+
+async function bookCourtHistoryEntry({
+  playerId,
+  playerName,
+  reason,
+  kind,
+  points = 0,
+  handicap = 0,
+  clearsYellowCard = false
+}) {
+  const pointsAdded = Math.max(0, Number(points) || 0);
+  const handicapAdded = Math.max(0, Number(handicap) || 0);
+  const historyId = generateId("ch");
+  const timestamp = Date.now();
+  const emoji = kind === "yellow_card_hit" ? "🟡" : "🧾";
+  const label = kind === "yellow_card_hit" ? `+${pointsAdded} Punkte (Gelbe Karte)` : reason;
+  const resolvedBy = getEffectivePlayer()?.name || "Spieler";
+  let handicapTargetBucket = null;
+
+  const playerTx = await fb.runTransaction(roomRef(`players/${playerId}`), (player) => {
+    if (!player) return;
+    player.penaltiesTotal = (Number(player.penaltiesTotal) || 0) + pointsAdded;
+    player.courtCount = (Number(player.courtCount) || 0) + 1;
+    if (clearsYellowCard) player.yellowCard = false;
+    if (handicapAdded > 0) {
+      const nextHandicap = Number(player.pendingNextHole?.wheelHandicap) || 0;
+      handicapTargetBucket = nextHandicap < 1 ? "pendingNextHole" : "pendingAfterNext";
+      player[handicapTargetBucket] = player[handicapTargetBucket] || {};
+      player[handicapTargetBucket].wheelHandicap =
+        (Number(player[handicapTargetBucket].wheelHandicap) || 0) + handicapAdded;
+      player[handicapTargetBucket].wheelHandicapHistoryIds = [
+        ...(player[handicapTargetBucket].wheelHandicapHistoryIds || []),
+        historyId
+      ];
+    }
+    return player;
+  });
+  if (!playerTx.committed) throw new Error(`Gerichts-Eintrag für ${playerName} konnte nicht gebucht werden.`);
+
+  await fb.set(roomRef(`court/history/${historyId}`), {
+    ts: timestamp,
+    accusedId: playerId,
+    accuserId: effectivePlayerId(),
+    reason,
+    resolutionType: kind,
+    label,
+    emoji,
+    appliedSummary: `+${pointsAdded} Strafpunkt${pointsAdded === 1 ? "" : "e"} gebucht.`,
+    yellowTriggered: false,
+    penaltyPointsAdded: pointsAdded,
+    wheelHandicapAdded: handicapAdded,
+    handicapTargetBucket,
+    yellowCardSet: false,
+    yellowCardCleared: Boolean(clearsYellowCard),
+    resolvedBy,
+    undone: false
+  });
+
+  await addFeed("court", `${emoji} ${playerName}: ${reason} (+${pointsAdded} Punkt${pointsAdded === 1 ? "" : "e"}, kein Glücksrad).`);
+  triggerFeedback(pointsAdded > 0 ? "danger" : "gold");
+  showToast("Strafe eingetragen", "success");
 }
 
 async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolutionType, outcome }) {
@@ -1138,6 +1281,10 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
     if (wheelHandicapAdded > 0 && handicapTargetBucket) {
       p[handicapTargetBucket] = p[handicapTargetBucket] || {};
       p[handicapTargetBucket].wheelHandicap = (Number(p[handicapTargetBucket].wheelHandicap) || 0) + wheelHandicapAdded;
+      p[handicapTargetBucket].wheelHandicapHistoryIds = [
+        ...(p[handicapTargetBucket].wheelHandicapHistoryIds || []),
+        historyId
+      ];
     }
     return p;
   });
@@ -1211,38 +1358,103 @@ async function triggerCourtWheelSpin() {
   await addFeed("court", `🎡 Das Glücksrad dreht sich für ${accused.name}…`);
 }
 
-async function undoCourtHistory(historyId) {
-  let entrySnapshot = null;
-  const tx = await fb.runTransaction(roomRef(`court/history/${historyId}`), (curr) => {
-    if (!curr || curr.undone) return;
-    entrySnapshot = { ...curr };
-    return { ...curr, undone: true, undoneAt: Date.now() };
+async function toggleHistoryEntryUndo(historyId, shouldUndo) {
+  const visibleEntry = state.room?.court?.history?.[historyId];
+  if (!visibleEntry || Boolean(visibleEntry.undone) === shouldUndo) return;
+  const actionLabel = shouldUndo ? "widerrufen (Undo)" : "wieder aktivieren (Redo)";
+  const confirmed = await confirmAction({
+    title: shouldUndo ? "Urteil widerrufen (Undo)?" : "Undo rückgängig machen (Redo)?",
+    message: `„${visibleEntry.reason || "Eintrag"}“ für ${visibleEntry.playerName || state.room?.players?.[visibleEntry.accusedId]?.name || "Spieler"} wirklich ${actionLabel}? Die Scorecard rechnet sofort neu.`,
+    confirmText: shouldUndo ? "Ja, Undo" : "Ja, Redo",
+    cancelText: "Abbrechen",
+    danger: shouldUndo
   });
+  if (!confirmed) return;
 
-  if (!tx.committed || !entrySnapshot) return;
+  let entrySnapshot = null;
+  let updatedEntry = null;
+  const tx = await fb.runTransaction(roomRef(`court/history/${historyId}`), (current) => {
+    if (!current || Boolean(current.undone) === shouldUndo) return;
+    entrySnapshot = { ...current };
+    const player = state.room?.players?.[current.accusedId];
+    const undoBucket = ["activeThisHole", "pendingNextHole", "pendingAfterNext"]
+      .find((bucket) => player?.[bucket]?.wheelHandicapHistoryIds?.includes(historyId));
+    updatedEntry = {
+      ...current,
+      undone: shouldUndo,
+      ...(shouldUndo
+        ? { undoneAt: Date.now(), undoneBy: getEffectivePlayer()?.name || "Host", ...(undoBucket ? { undoBucket } : {}) }
+        : { redoneAt: Date.now(), redoneBy: getEffectivePlayer()?.name || "Host" })
+    };
+    return updatedEntry;
+  });
+  if (!tx.committed || !entrySnapshot || !updatedEntry) return;
 
-  await fb.runTransaction(roomRef(`players/${entrySnapshot.accusedId}`), (p) => {
-    if (!p) return p;
-    p.penaltiesTotal = Math.max(0, (Number(p.penaltiesTotal) || 0) - (Number(entrySnapshot.penaltyPointsAdded) || 0));
-    p.courtCount = Math.max(0, (Number(p.courtCount) || 0) - 1);
-    if (entrySnapshot.yellowCardSet) p.yellowCard = false;
-    if (entrySnapshot.yellowCardCleared) p.yellowCard = true;
-    if ((Number(entrySnapshot.wheelHandicapAdded) || 0) > 0) {
-      // Handicap möglichst exakt aus der Ursprungsschublade zurücknehmen (Fallback falls schon weitergerückt)
-      const order = [entrySnapshot.handicapTargetBucket, "pendingAfterNext", "pendingNextHole", "activeThisHole"].filter(Boolean);
-      for (const b of order) {
-        if ((Number(p[b]?.wheelHandicap) || 0) > 0) {
-          p[b].wheelHandicap = Math.max(0, Number(p[b].wheelHandicap) - 1);
-          break;
+  const playerId = entrySnapshot.accusedId;
+  const historyAfterToggle = Object.entries(state.room?.court?.history || {})
+    .map(([id, entry]) => id === historyId ? { id, ...updatedEntry } : { id, ...(entry || {}) });
+  if (!historyAfterToggle.some((entry) => entry.id === historyId)) {
+    historyAfterToggle.push({ id: historyId, ...updatedEntry });
+  }
+  const yellowEntries = historyAfterToggle
+    .filter((entry) => (entry.accusedId || entry.playerId) === playerId && !entry.undone)
+    .sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  const hasYellowCardHistory = yellowEntries.some((entry) => entry.yellowCardSet || entry.yellowCardCleared);
+  let yellowCard = Boolean(state.room?.players?.[playerId]?.yellowCard);
+  if (hasYellowCardHistory) {
+    for (const entry of yellowEntries) {
+      if (entry.yellowCardSet) yellowCard = true;
+      if (entry.yellowCardCleared) yellowCard = false;
+    }
+  }
+
+  const appliedToLockedScore = Object.values(state.room?.holes || {}).some((hole) =>
+    hole?.scores?.[playerId]?.wheelHandicapHistoryIds?.includes(historyId)
+  );
+  const playerTx = await fb.runTransaction(roomRef(`players/${playerId}`), (player) => {
+    if (!player) return;
+    const direction = shouldUndo ? -1 : 1;
+    player.penaltiesTotal = Math.max(
+      0,
+      (Number(player.penaltiesTotal) || 0) + direction * (Number(entrySnapshot.penaltyPointsAdded) || 0)
+    );
+    player.courtCount = Math.max(0, (Number(player.courtCount) || 0) + direction);
+    player.yellowCard = yellowCard;
+
+    const handicap = Number(entrySnapshot.wheelHandicapAdded) || 0;
+    if (handicap > 0 && !appliedToLockedScore) {
+      const buckets = ["activeThisHole", "pendingNextHole", "pendingAfterNext"];
+      if (shouldUndo) {
+        let bucket = buckets.find((key) => player[key]?.wheelHandicapHistoryIds?.includes(historyId));
+        if (!bucket) {
+          bucket = [
+            entrySnapshot.handicapTargetBucket,
+            "pendingAfterNext",
+            "pendingNextHole",
+            "activeThisHole"
+          ].find((key) => key && (Number(player[key]?.wheelHandicap) || 0) >= handicap);
         }
+        if (bucket) {
+          player[bucket].wheelHandicap = Math.max(0, (Number(player[bucket].wheelHandicap) || 0) - handicap);
+          player[bucket].wheelHandicapHistoryIds = (player[bucket].wheelHandicapHistoryIds || [])
+            .filter((id) => id !== historyId);
+        }
+      } else {
+        const bucket = entrySnapshot.undoBucket || entrySnapshot.handicapTargetBucket || "pendingNextHole";
+        player[bucket] = player[bucket] || {};
+        player[bucket].wheelHandicap = (Number(player[bucket].wheelHandicap) || 0) + handicap;
+        const ids = player[bucket].wheelHandicapHistoryIds || [];
+        if (!ids.includes(historyId)) player[bucket].wheelHandicapHistoryIds = [...ids, historyId];
       }
     }
-    return p;
+    return player;
   });
+  if (!playerTx.committed) throw new Error("Spielerwerte für Undo/Redo konnten nicht aktualisiert werden.");
 
-  const name = state.room?.players?.[entrySnapshot.accusedId]?.name || "Spieler";
-  await addFeed("admin", `Host hat Gerichts-Urteil für ${name} (${entrySnapshot.label}) rückgängig gemacht.`, true);
-  showToast("Urteil rückgängig gemacht", "success");
+  const playerName = state.room?.players?.[playerId]?.name || "Spieler";
+  const verb = shouldUndo ? "Undo" : "Redo";
+  await addFeed("admin", `Host hat ${verb} für ${playerName} (${entrySnapshot.label || entrySnapshot.reason}) ausgeführt.`, true);
+  showToast(shouldUndo ? "Urteil rückgängig gemacht" : "Urteil wiederhergestellt", "success");
 }
 
 /* =========================================================
@@ -1265,6 +1477,7 @@ function syncCourtOverlay() {
   $("#btn-petz").classList.toggle("is-live", Boolean(activeCase && activeCase.status !== "resolved"));
 
   if (settings.petzMode === "off" && !activeCase) {
+    state.courtOpenManual = false;
     hideCourtOverlay();
     return;
   }
@@ -1272,6 +1485,12 @@ function syncCourtOverlay() {
   const shouldShow =
     (activeCase && state.dismissedCaseId !== activeCase.caseId) ||
     state.courtOpenManual;
+
+  if (!activeCase) {
+    state.courtOpenManual = false;
+    hideCourtOverlay();
+    return;
+  }
 
   if (!shouldShow) {
     hideCourtOverlay();
@@ -1281,73 +1500,7 @@ function syncCourtOverlay() {
   root.classList.remove("hidden");
   root.setAttribute("aria-hidden", "false");
 
-  // 1) Kein aktiver Fall -> Formular „🚨 Petzen“
-  if (!activeCase) {
-    const key = "form";
-    if (state.renderedCourtKey === key) return;
-    state.renderedCourtKey = key;
-
-    const myId = effectivePlayerId();
-    const players = getActivePlayerEntries();
-    const playerOpts = players
-      .map((p) => `<option value="${p.id}" ${p.id === myId ? "" : ""}>${escapeHtml(p.name)}${p.yellowCard ? " (🟡 Gelb)" : ""}</option>`)
-      .join("");
-
-    const activeRuleReasons = getActiveFifoList()
-      .map((x) => getFifoRule(x.ruleId)?.title)
-      .filter(Boolean);
-    const reasonOpts = [
-      ...activeRuleReasons.map((t) => `<option value="${escapeHtml(`Verstoß: ${t}`)}">📜 ${escapeHtml(t)}</option>`),
-      ...BASIC_RULES.map((b) => `<option value="${escapeHtml(b.title)}">${escapeHtml(b.title)}</option>`),
-      `<option value="__custom__">Sonstiger Grund…</option>`
-    ].join("");
-
-    root.innerHTML = `
-      <div class="modal-backdrop" data-action="close-court-local"></div>
-      <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="Petzen">
-        <div class="modal-header">
-          <h3 class="modal-title text-bad">🚨 Verstoß melden (Petzen)</h3>
-          <button type="button" class="icon-btn" data-action="close-court-local" aria-label="Schließen">✕</button>
-        </div>
-        <div class="modal-body">
-          <p class="text-xs muted">Löst sofort auf allen Handys den Alarm aus. Bei aktiver 🟡 Gelber Karte gibt es statt Rad direkt +2 Punkte.</p>
-          <div class="field">
-            <label for="court-accused">Wen hat's erwischt?</label>
-            <select id="court-accused" class="select">${playerOpts}</select>
-          </div>
-          <div class="field">
-            <label for="court-reason">Welcher Verstoß?</label>
-            <select id="court-reason" class="select">${reasonOpts}</select>
-          </div>
-          <div class="field hidden" id="court-custom-wrap">
-            <label for="court-custom-text">Kurze Begründung</label>
-            <input id="court-custom-text" class="input" type="text" placeholder="z. B. Handy gescrollt…" maxlength="48" />
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-action="close-court-local">Abbrechen</button>
-          <button type="button" class="btn btn-danger" id="btn-submit-petz">🚨 Alarm auslösen</button>
-        </div>
-      </div>
-    `;
-
-    const selReason = $("#court-reason", root);
-    const wrapCustom = $("#court-custom-wrap", root);
-    selReason.addEventListener("change", () => {
-      wrapCustom.classList.toggle("hidden", selReason.value !== "__custom__");
-    });
-    $("#btn-submit-petz", root).addEventListener("click", async () => {
-      const accusedId = $("#court-accused", root).value;
-      const rawReason = selReason.value === "__custom__"
-        ? $("#court-custom-text", root).value.trim() || "Regelverstoß"
-        : selReason.value;
-      if (!accusedId) return;
-      await createCourtCase({ accusedId, reason: rawReason });
-    });
-    return;
-  }
-
-  // 2) Aktiver Fall existiert
+  // Aktiver Fall existiert
   const accused = state.room?.players?.[activeCase.accusedId];
   const accuser = state.room?.players?.[activeCase.accuserId];
   const accName = accused?.name || "Spieler";
@@ -1478,42 +1631,163 @@ function syncCourtOverlay() {
 /* =========================================================
    STANDARD-MODALS
    ========================================================= */
-function getSortedFeedEntries() {
+function classifyFeedEntry(ev, text) {
+  const categories = ["system", "scores", "court", "rules"];
+  if (categories.includes(ev?.category)) return ev.category;
+  const value = String(text || "").toLowerCase();
+
+  if (
+    value.startsWith("einstellung ") ||
+    value.startsWith("admin-schalter ") ||
+    value.includes("karten-pin für loch") ||
+    value.includes("test-löcher angelegt") ||
+    value.includes("hat den raum ") ||
+    value.includes("ist dem turnier beigetreten")
+  ) {
+    return "system";
+  }
+  if (
+    value.includes("verstoß") ||
+    value.includes("urteil") ||
+    value.includes("gelbe karte") ||
+    value.includes("handicap") ||
+    value.includes("freispruch") ||
+    value.includes("fix-strafe") ||
+    value.startsWith("undo:") ||
+    value.startsWith("redo:") ||
+    value.includes("petz")
+  ) {
+    return "court";
+  }
+  if (
+    value.includes("regel") ||
+    value.includes("daumen-master") ||
+    value.includes("trink-buddies") ||
+    value.includes("weitergegeben") ||
+    value.includes("übergeben")
+  ) {
+    return "rules";
+  }
+
+  const typeCategories = {
+    court: "court",
+    rule: "rules",
+    hole: "rules",
+    score: "scores",
+    eval: "scores",
+    checkin: "scores"
+  };
+  return typeCategories[ev?.type] || (ev?.type === "admin" ? "system" : "scores");
+}
+
+function formatFeedDisplay(ev) {
+  let raw = String(ev?.text || "").trim();
+  let viaHost = Boolean(ev?.byHost);
+  const proxyMatch = raw.match(/^Host hat für\s+(.+?)\s+gehandelt:\s*(.+)$/i);
+  if (proxyMatch) {
+    viaHost = true;
+    raw = proxyMatch[2].trim();
+  }
+
+  raw = raw.replace(
+    /^(.+?)\s+hat an\s+(Loch\s+\d+(?:\s*\([^)]+\))?)\s+eingecheckt\.?$/i,
+    "$1 · Check-in $2"
+  );
+
+  const settingMap = {
+    caddySwapEnabled: "Caddy-Tausch",
+    cardsEnabled: "Kartendeck",
+    deckEnabled: "Kartendeck",
+    timeBombEnabled: "Zeitbombe",
+    timebombEnabled: "Zeitbombe",
+    dresscodeEnabled: "Dresscode-Bonus",
+    fixPenaltiesEnabled: "Fix-Strafen-Menü",
+    fixedPenaltiesEnabled: "Fix-Strafen-Menü"
+  };
+  raw = raw.replace(/^Einstellung\s+([a-zA-Z0-9_]+):/i, (_, key) =>
+    `Admin-Schalter ${settingMap[key] || key}:`
+  );
+
+  return {
+    text: raw,
+    viaHost,
+    category: classifyFeedEntry(ev, raw),
+    ts: ev?.ts || 0
+  };
+}
+
+function getSortedFeedEntries(filter = "game") {
   return Object.values(state.room?.liveFeed || {})
-    .sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    .map((entry) => formatFeedDisplay(entry))
+    .filter((entry) => {
+      if (filter === "all") return true;
+      if (filter === "game") return entry.category !== "system";
+      return entry.category === filter;
+    })
+    .sort((a, b) => a.ts - b.ts);
 }
 
 function buildFeedListHtml(entries) {
-  if (!entries.length) return `<div class="empty-state">Noch keine Ereignisse.</div>`;
-  return entries.map((ev) => `
-    <div class="feed-item">
-      <span>${ev.byHost ? `<strong class="text-gold">[Host]</strong> ` : ""}${escapeHtml(ev.text)}</span>
-      <span class="feed-time">${formatTime(ev.ts)}</span>
+  if (!entries.length) return `<div class="empty-state">Keine passenden Spiel-Ereignisse.</div>`;
+  return entries.map((entry, idx) => `
+    <div class="feed-item ${idx === entries.length - 1 ? "is-latest" : ""}">
+      <span>${entry.viaHost ? `<span class="host-tag">Host</span>` : ""}${escapeHtml(entry.text)}</span>
+      <span class="feed-time">${formatTime(entry.ts)}</span>
     </div>
   `).join("");
 }
 
+function buildFeedFilterBarHtml() {
+  const filters = [
+    ["game", "Spiel"],
+    ["scores", "Scores"],
+    ["court", "Urteile"],
+    ["rules", "Regeln"],
+    ["all", "Alles (inkl. Host)"]
+  ];
+  return `
+    <div class="feed-filter-bar">
+      ${filters.map(([key, label]) => `
+        <button type="button" class="feed-filter-chip ${liveFeedFilter === key ? "is-active" : ""}"
+                data-action="set-feed-filter" data-filter="${key}">${label}</button>
+      `).join("")}
+    </div>
+  `;
+}
+
 function openLiveFeedModal() {
-  const entries = getSortedFeedEntries();
+  const entries = getSortedFeedEntries(liveFeedFilter);
   openModal({
     title: "Live-Feed",
     bodyHtml: `
-      <div id="live-feed-modal-count" class="text-xs dim">${entries.length} Ereignis${entries.length === 1 ? "" : "se"} · Neueste oben</div>
+      <div id="live-feed-filter-wrap">${buildFeedFilterBarHtml()}</div>
+      <div id="live-feed-modal-count" class="text-xs dim" style="margin-bottom:6px;">
+        ${entries.length} Ereignis${entries.length === 1 ? "" : "se"} · Neueste unten
+      </div>
       <div id="live-feed-modal-list" class="feed-list">${buildFeedListHtml(entries)}</div>
     `,
     footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Schließen</button>`
   });
+
+  requestAnimationFrame(() => {
+    const listEl = $("#live-feed-modal-list");
+    if (listEl) listEl.scrollTop = listEl.scrollHeight;
+  });
 }
 
-function refreshLiveFeedModalIfOpen() {
+function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
   const listEl = $("#live-feed-modal-list");
   if (!listEl) return;
-  const entries = getSortedFeedEntries();
+  const wasNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 64;
+  const entries = getSortedFeedEntries(liveFeedFilter);
+
   listEl.innerHTML = buildFeedListHtml(entries);
   const countEl = $("#live-feed-modal-count");
-  if (countEl) {
-    countEl.textContent = `${entries.length} Ereignis${entries.length === 1 ? "" : "se"} · Neueste oben`;
-  }
+  if (countEl) countEl.textContent = `${entries.length} Ereignis${entries.length === 1 ? "" : "se"} · Neueste unten`;
+  const filterWrap = $("#live-feed-filter-wrap");
+  if (filterWrap) filterWrap.innerHTML = buildFeedFilterBarHtml();
+
+  if (forceScrollBottom || wasNearBottom) listEl.scrollTop = listEl.scrollHeight;
 }
    function openDrinkInfoModal(focusCategory = null) {
   const rows = DRINK_ORDER.map((key) => {
@@ -1661,78 +1935,136 @@ function openConfirmLockModal(holeId, { actualSips, skipped }) {
   });
 }
 
-function openAddHoleModal(isExtra = false, lat = null, lng = null) {
-  const opts = DRINK_ORDER.map(
-    (k) => `<option value="${k}" ${k === "normal" ? "selected" : ""}>${DRINK_CATEGORIES[k].label} (${DRINK_CATEGORIES[k].examples})</option>`
-  ).join("");
-
+function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null, lng = null } = {}) {
+  const isEdit = Boolean(existingHole);
+  const categoryToDrinkCategory = {
+    Mini: "mini",
+    Normal: "normal",
+    "Groß": "gross",
+    Shot: "shot"
+  };
+  const existingDrinkCategory = existingHole?.drinkCategory || "normal";
+  const currentCategory = existingHole?.category ||
+    DRINK_CATEGORIES[existingDrinkCategory]?.label ||
+    "Normal";
+  const categories = Object.keys(HOLE_CATEGORY_DEFAULTS);
+  if (!categories.includes(currentCategory)) categories.push(currentCategory);
+  const currentDefaults = HOLE_CATEGORY_DEFAULTS[currentCategory] || {
+    par: existingHole?.par ?? getDrinkMeta(existingDrinkCategory).par,
+    cap: existingHole?.cap ?? existingHole?.deckel ?? getDrinkMeta(existingDrinkCategory).deckel
+  };
   const pinHint = typeof lat === "number" && typeof lng === "number"
     ? `<span class="badge badge-blue">📍 Karten-Pin gesetzt (${lat.toFixed(4)}, ${lng.toFixed(4)})</span>`
-    : `<span class="text-xs dim">Ohne Karten-Pin (kannst du später per „📍 Pin“ auf der Straßenkarte nachsetzen).</span>`;
+    : "";
+  const categoryOptions = categories.map((category) => `
+    <option value="${escapeHtml(category)}" ${category === currentCategory ? "selected" : ""}>${escapeHtml(category)}</option>
+  `).join("");
+  const drinkPresets = DRINK_PRESETS.map((drink) =>
+    `<option value="${escapeHtml(drink)}"></option>`
+  ).join("");
 
   openModal({
-    title: isExtra ? "Extra-Loch anhängen" : "Neues Loch anlegen",
+    title: isEdit ? `Loch ${existingHole.number ?? existingHole.order} bearbeiten` : isExtra ? "Extra-Loch anhängen" : "Neues Loch anlegen",
     bodyHtml: `
-      <form id="form-add-hole" class="stack">
-        ${pinHint}
-        <div class="field">
-          <label for="new-hole-name">Bar- / Lochname (frei wählbar)</label>
-          <input id="new-hole-name" class="input" type="text" placeholder="z. B. Irish Pub, Finale Bar…" maxlength="36" required />
+      ${pinHint}
+      <label class="field-label" for="hole-name">Bar / Ort</label>
+      <input id="hole-name" type="text" class="input" maxlength="36" value="${escapeHtml(existingHole?.name || "")}" placeholder="z. B. Clubhaus Bar" />
+
+      <label class="field-label" for="hole-category" style="margin-top:10px;">Kategorie</label>
+      <select id="hole-category" class="input">${categoryOptions}</select>
+
+      <label class="field-label" for="hole-drink" style="margin-top:10px;">Getränk (für dieses Loch)</label>
+      <input id="hole-drink" type="text" class="input" list="drink-presets-list"
+             value="${escapeHtml(existingHole?.drink || "")}" placeholder="z. B. Helles 0,5l oder Aperol Spritz" />
+      <datalist id="drink-presets-list">${drinkPresets}</datalist>
+
+      <label class="field-label" for="hole-drink-alt" style="margin-top:10px;">Alkoholfreie Alternative (optional)</label>
+      <input id="hole-drink-alt" type="text" class="input"
+             value="${escapeHtml(existingHole?.drinkAlt || "")}" placeholder="z. B. Alkoholfreies Radler / Tonic" />
+
+      <div class="grid-2" style="margin-top:10px;">
+        <div>
+          <label class="field-label" for="hole-par">Par (Schlucke)</label>
+          <input id="hole-par" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.par ?? currentDefaults.par))}" />
         </div>
-        <div class="field">
-          <div class="row-between">
-            <label for="new-hole-cat">Getränke-Kategorie</label>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-cat-preview-info" style="min-height:auto;padding:2px 6px;">ⓘ Tabelle</button>
-          </div>
-          <select id="new-hole-cat" class="select">${opts}</select>
+        <div>
+          <label class="field-label" for="hole-cap">Deckel (+)</label>
+          <input id="hole-cap" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.cap ?? existingHole?.deckel ?? currentDefaults.cap))}" />
         </div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="new-hole-par">Par</label>
-            <input id="new-hole-par" class="input tabular" type="number" min="1" max="20" value="3" disabled />
-          </div>
-          <div class="field">
-            <label for="new-hole-deckel">Deckel (+)</label>
-            <input id="new-hole-deckel" class="input tabular" type="number" min="1" max="15" value="3" disabled />
-          </div>
-        </div>
-      </form>
+      </div>
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
-      <button type="button" class="btn btn-primary" id="btn-submit-hole">Speichern</button>
-    `,
-    onMount: (root) => {
-      const catSel = $("#new-hole-cat", root);
-      const parIn = $("#new-hole-par", root);
-      const decIn = $("#new-hole-deckel", root);
-      const syncFields = () => {
-        const meta = getDrinkMeta(catSel.value);
-        parIn.value = meta.par;
-        decIn.value = meta.deckel;
-        parIn.disabled = !meta.parEditable;
-        decIn.disabled = !meta.deckelEditable;
-      };
-      catSel.addEventListener("change", syncFields);
-      $("#btn-cat-preview-info", root).addEventListener("click", () => openDrinkInfoModal(catSel.value));
-      $("#btn-submit-hole", root).addEventListener("click", async () => {
-        const name = $("#new-hole-name", root).value.trim();
-        if (!name) return showToast("Bitte Namen eingeben.", "error");
-        await addHole({
-          name,
-          drinkCategory: catSel.value,
-          par: Number(parIn.value),
-          deckel: Number(decIn.value),
-          isExtra,
-          lat,
-          lng
-        });
-        state.pinMode = null;
-        setLeafletPinningClass(false);
-        closeModal();
-      });
+      <button type="button" id="hole-save-btn" class="btn btn-gold">${isEdit ? "Änderungen speichern" : "Loch anlegen"}</button>
+    `
+  });
+
+  const categoryEl = $("#hole-category");
+  const parEl = $("#hole-par");
+  const capEl = $("#hole-cap");
+  categoryEl?.addEventListener("change", () => {
+    const defaults = HOLE_CATEGORY_DEFAULTS[categoryEl.value];
+    if (defaults && parEl && capEl) {
+      parEl.value = defaults.par;
+      capEl.value = defaults.cap;
     }
   });
+
+  $("#hole-save-btn")?.addEventListener("click", async () => {
+    const name = $("#hole-name")?.value?.trim() || "";
+    if (!name) return showToast("Bitte Namen eingeben.", "error");
+    const category = categoryEl?.value || "Normal";
+    const drinkCategory = categoryToDrinkCategory[category] ||
+      Object.keys(DRINK_CATEGORIES).find((key) => DRINK_CATEGORIES[key].label === category) ||
+      existingDrinkCategory;
+    const drink = $("#hole-drink")?.value?.trim() || "";
+    const drinkAlt = $("#hole-drink-alt")?.value?.trim() || "";
+    const par = Math.min(15, Math.max(1, Number(parEl?.value) || 3));
+    const cap = Math.min(15, Math.max(1, Number(capEl?.value) || 3));
+    const ok = await confirmAction({
+      title: isEdit ? "Loch-Änderungen speichern?" : "Loch anlegen?",
+      message: `${name}${drink ? ` · ${drink}` : ""} (${category}, Par ${par}, Deckel +${cap})`,
+      confirmText: isEdit ? "Speichern" : "Anlegen",
+      cancelText: "Abbrechen"
+    });
+    if (!ok) return;
+
+    closeModal();
+    if (isEdit) {
+      await fb.update(roomRef(`holes/${existingHole.id}`), {
+        name,
+        category,
+        drink,
+        drinkAlt,
+        drinkCategory,
+        par,
+        deckel: cap,
+        cap
+      });
+      await addFeed("hole", `Loch ${existingHole.order} angepasst: ${name}${drink ? ` (${drink})` : ""}`, true);
+      showToast("Loch aktualisiert", "success");
+      return;
+    }
+
+    await addHole({
+      name,
+      category,
+      drink,
+      drinkAlt,
+      drinkCategory,
+      par,
+      deckel: cap,
+      isExtra,
+      lat,
+      lng
+    });
+    state.pinMode = null;
+    setLeafletPinningClass(false);
+  });
+}
+
+function openAddHoleModal(isExtra = false, lat = null, lng = null) {
+  return openHoleEditorModal(null, { isExtra, lat, lng });
 }
 
 function openTabuEditModal(uid, currentWords = []) {
@@ -1870,6 +2202,7 @@ function renderRouteTab() {
   const settings = getSettings();
   const me = getEffectivePlayer();
   const pid = effectivePlayerId();
+  const myScoreBreakdown = computePlayerScoreBreakdown(state.room, pid);
   const activePlayers = getActivePlayerEntries();
   const currentHole = holes.find((h) => h.id === state.expandedHoleId) || holes[0];
   const ruleChooserId = getLatestRuleChooserId();
@@ -1948,6 +2281,7 @@ function renderRouteTab() {
   const holeCards = holes.map((h) => {
     const isExpanded = h.id === state.expandedHoleId;
     const myScore = h.scores?.[pid];
+    const myScoreItem = myScoreBreakdown.holeItems.find((item) => item.holeId === h.id);
     const isCheckedIn = Boolean(h.checkIns?.[pid]);
     const checkedIds = Object.keys(h.checkIns || {}).filter((id) => state.room.players?.[id] && !state.room.players[id].removed);
     const lockedCount = activePlayers.filter((p) => h.scores?.[p.id]?.locked).length;
@@ -2004,6 +2338,8 @@ function renderRouteTab() {
         : "";
 
       if (myScore?.locked) {
+        const displayedScore = myScoreItem?.points ?? myScore.effectiveScore;
+        const displayedPreload = myScoreItem?.preloadApplied ?? myScore.preloadApplied;
         const resLabel = myScore.skipped
           ? "Skip / Aufgegeben"
           : myScore.fullSpill
@@ -2015,8 +2351,8 @@ function renderRouteTab() {
           ${stepBar}
           <div class="kpi-box" style="border-color:rgba(52,168,116,0.4);">
             <div class="text-xs text-good" style="font-weight:700;">EINGETRAGEN &amp; GESPERRT ${myScore.crown ? "· 👑 LOCH-KRONE" : ""}</div>
-            <div class="kpi-value mt-1">${formatScore(myScore.effectiveScore)}</div>
-            <div class="kpi-label">${escapeHtml(resLabel)}${myScore.preloadApplied ? ` (inkl. +${myScore.preloadApplied} Handicap)` : ""}</div>
+            <div class="kpi-value mt-1">${formatScore(displayedScore)}</div>
+            <div class="kpi-label">${escapeHtml(resLabel)}${displayedPreload ? ` (inkl. +${displayedPreload} Handicap)` : ""}</div>
           </div>
           ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${h.id}" data-player-id="${pid}">Admin: Score korrigieren</button>` : ""}
         `;
@@ -2050,6 +2386,7 @@ function renderRouteTab() {
 
       const hostControls = state.isHost
         ? `<div class="row-wrap mt-1" style="border-top:1px solid var(--border);padding-top:10px;">
+             <button type="button" class="btn btn-secondary btn-sm" data-action="open-hole-editor" data-hole-id="${escapeHtml(h.id)}">Loch bearbeiten</button>
              ${!routeLocked ? `<button type="button" class="btn btn-secondary btn-sm" data-action="start-pin-move" data-hole-id="${h.id}">📍 Pin ${hasPin ? "verschieben" : "setzen"}</button>` : ""}
              ${!h.evaluated && lockedCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="force-eval-hole" data-hole-id="${h.id}">Manuell auswerten (${lockedCount}/${activePlayers.length})</button>` : ""}
              ${!h.evaluated && !routeLocked ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-hole" data-hole-id="${h.id}">Löschen</button>` : ""}
@@ -2065,11 +2402,11 @@ function renderRouteTab() {
           <div>
             <div class="hole-num">Loch ${h.order}${h.isExtra ? " · Extra" : ""}${h.evaluated ? " · Abgeschlossen" : ""}${hasPin ? " · 📍" : ""}</div>
             <div class="hole-name">${escapeHtml(h.name)}</div>
-            <div class="hole-meta">${escapeHtml(getDrinkMeta(h.drinkCategory).label)} · Par ${h.par} · Deckel +${h.deckel} · ${lockedCount}/${activePlayers.length} fertig</div>
+            <div class="hole-meta">${escapeHtml(h.category || getDrinkMeta(h.drinkCategory).label)} · Par ${h.par} · Deckel +${h.deckel} · ${lockedCount}/${activePlayers.length} fertig${h.drink ? ` · ${escapeHtml(h.drink)}` : ""}${h.drinkAlt ? ` · Alkoholfrei: ${escapeHtml(h.drinkAlt)}` : ""}</div>
           </div>
           <div class="row">
             <button type="button" class="icon-btn" style="width:30px;height:30px;" data-action="drink-info" data-cat="${escapeHtml(h.drinkCategory)}" title="Punktetabelle">ⓘ</button>
-            ${myScore?.locked ? `<span class="badge badge-green tabular">${formatScore(myScore.effectiveScore)}</span>` : ""}
+            ${myScore?.locked ? `<span class="badge badge-green tabular">${formatScore(myScoreItem?.points ?? myScore.effectiveScore)}</span>` : ""}
             <span class="dim text-sm">${isExpanded ? "▲" : "▼"}</span>
           </div>
         </div>
@@ -2078,34 +2415,34 @@ function renderRouteTab() {
     `;
   }).join("");
 
-  const allFeed = getSortedFeedEntries();
-  const latestThree = allFeed.slice(0, 3);
+  const relevantFeed = getSortedFeedEntries("game");
+  const latestThree = relevantFeed.slice(-3);
   const miniFeedCard = `
     <button type="button" class="card mini-feed-card" data-action="open-live-feed" aria-label="Vollständigen Live-Feed öffnen">
       <div class="row-between">
-        <span class="section-label" style="padding:0;">Live-Feed (${allFeed.length})</span>
-        <span class="text-xs dim">Alle anzeigen →</span>
+        <span class="section-label" style="padding:0;">Live-Feed (${relevantFeed.length})</span>
+        <span class="text-xs dim">Verlauf öffnen →</span>
       </div>
       <div class="mini-feed-list">
         ${latestThree.length > 0
           ? latestThree.map((ev, idx) => `
-              <div class="mini-feed-item ${idx === 0 ? "is-latest" : ""}">
-                <span class="mini-feed-text">${ev.byHost ? `<strong class="text-gold">[Host]</strong> ` : ""}${escapeHtml(ev.text)}</span>
+              <div class="mini-feed-item ${idx === latestThree.length - 1 ? "is-latest" : ""}">
+                <span class="mini-feed-text">${ev.viaHost ? `<span class="host-tag">Host</span>` : ""}${escapeHtml(ev.text)}</span>
                 <span class="feed-time">${formatTime(ev.ts)}</span>
               </div>
             `).join("")
-          : `<div class="text-xs dim">Noch keine Ereignisse.</div>`}
+          : `<div class="text-xs dim">Noch keine Spiel-Aktionen.</div>`}
       </div>
     </button>
   `;
 
   root.innerHTML = `
+    ${miniFeedCard}
     ${holes.length > 0 ? hybridMapCard : ""}
     ${holeEmpty}
     ${adminBar}
     ${miniRulesBar}
     <div class="stack">${holeCards}</div>
-    ${miniFeedCard}
   `;
 
   // Leaflet flackerfrei im Slot verankern (nur wenn Straßenkarte aktiv)
@@ -2115,6 +2452,7 @@ function renderRouteTab() {
       ensureLeafletMap(slot, {
         holes,
         expandedHoleId: state.expandedHoleId,
+        myPid: pid,
         onHoleClick: (hid) => {
           state.expandedHoleId = hid;
           renderRouteTab();
@@ -2135,12 +2473,145 @@ function renderRouteTab() {
   }
 }
 
+function fmtSigned(value) {
+  const number = Number(value) || 0;
+  if (number === 0) return "0";
+  return number > 0 ? `+${number}` : String(number);
+}
+
+function renderScorecardBreakdownTable() {
+  const holes = getSortedHoles(state.room);
+  const rows = getRoomPlayersArray()
+    .map((player) => computePlayerScoreBreakdown(state.room, player.id))
+    .sort((a, b) => a.total - b.total);
+
+  if (!rows.length) return `<div class="empty-state">Noch keine Spieler im Raum.</div>`;
+
+  return `
+    <div class="scorecard-wrap">
+      <table class="scorecard-table">
+        <thead>
+          <tr>
+            <th class="col-player">Spieler</th>
+            ${holes.map((hole) => `
+              <th title="${escapeHtml(hole.drink || hole.name || "")}">
+                L${escapeHtml(String(hole.number ?? hole.order ?? ""))}
+                <div class="text-xs dim">P${escapeHtml(String(hole.par ?? ""))}</div>
+              </th>
+            `).join("")}
+            <th class="scorecard-sep">Löcher</th>
+            <th>Strafen</th>
+            <th>Hcp</th>
+            <th>Bonus</th>
+            <th class="scorecard-sep">Gesamt</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows.map((row) => `
+            <tr class="scorecard-row" data-action="open-score-breakdown" data-player-id="${escapeHtml(row.playerId)}">
+              <td class="col-player">${escapeHtml(row.playerName)}</td>
+              ${holes.map((hole) => {
+                const item = row.holeItems.find((score) => score.holeId === hole.id);
+                if (!item || item.points == null) return `<td class="dim">–</td>`;
+                const cls = item.points < 0 ? "score-under" : item.points > 0 ? "score-over" : "";
+                const score = hole.scores?.[row.playerId];
+                const editAttrs = state.isHost && score?.locked
+                  ? `data-action="admin-edit-score" data-hole-id="${escapeHtml(hole.id)}" data-player-id="${escapeHtml(row.playerId)}"`
+                  : "";
+                return `<td class="${cls}" ${editAttrs}>${fmtSigned(item.points)}</td>`;
+              }).join("")}
+              <td class="scorecard-sep">${fmtSigned(row.holePoints)}</td>
+              <td class="${row.penaltyPoints > 0 ? "score-over" : "dim"}">${fmtSigned(row.penaltyPoints)}</td>
+              <td class="${row.handicapPoints > 0 ? "score-hcp" : "dim"}">${fmtSigned(row.handicapPoints)}</td>
+              <td class="${row.bonusPoints < 0 ? "score-bonus" : "dim"}">${fmtSigned(row.bonusPoints)}</td>
+              <td class="scorecard-sep score-total">${fmtSigned(row.total)}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    </div>
+    <div class="text-xs dim" style="margin-top:8px;">
+      Tipp auf einen Namen öffnet die Einzel-Rechnung.${state.isHost ? " Auf einen Loch-Score tippen, um ihn zu korrigieren." : ""}
+    </div>
+  `;
+}
+
+function openScoreBreakdownModal(playerId) {
+  const breakdown = computePlayerScoreBreakdown(state.room, playerId);
+  const holeRows = breakdown.holeItems.map((item) => `
+    <div class="breakdown-row">
+      <span>Loch ${escapeHtml(String(item.number))} · ${escapeHtml(item.name)}</span>
+      <span class="${item.points < 0 ? "score-under" : item.points > 0 ? "score-over" : "dim"}">${escapeHtml(item.detail)}</span>
+    </div>
+  `).join("");
+  const penaltyRows = breakdown.penaltyItems.length
+    ? breakdown.penaltyItems.map((item) => `
+        <div class="breakdown-row ${item.undone ? "history-item is-undone" : ""}">
+          <span class="history-text">${escapeHtml(item.label)} ${item.undone ? "(Undo)" : ""}</span>
+          <span class="${item.undone ? "dim" : "score-over"}">${fmtSigned(item.points)}</span>
+        </div>
+      `).join("")
+    : `<div class="text-xs dim">Keine Urteils- oder Fix-Strafen.</div>`;
+  const handicapRows = breakdown.handicapItems.length
+    ? breakdown.handicapItems.map((item) => {
+        const status = item.undone
+          ? "Undo"
+          : item.status === "in-hole-score"
+            ? "im Lochscore"
+            : "vorgemerkt";
+        return `
+          <div class="breakdown-row ${item.undone ? "history-item is-undone" : ""}">
+            <span class="history-text">${escapeHtml(item.label)} (${status})</span>
+            <span class="${item.undone ? "dim" : "score-hcp"}">${fmtSigned(item.points)}</span>
+          </div>
+        `;
+      }).join("")
+    : `<div class="text-xs dim">Kein Handicap aktiv.</div>`;
+  const bonusRows = breakdown.bonusItems.length
+    ? breakdown.bonusItems.map((item) => `
+        <div class="breakdown-row">
+          <span>${escapeHtml(item.label)}</span>
+          <span class="score-bonus">${fmtSigned(item.points)}</span>
+        </div>
+      `).join("")
+    : `<div class="text-xs dim">Keine Boni aktiv.</div>`;
+
+  openModal({
+    title: `Punkte: ${breakdown.playerName}`,
+    bodyHtml: `
+      <div class="breakdown-section">
+        <div class="section-label" style="padding:0 0 4px;">Löcher (${fmtSigned(breakdown.holePoints)})</div>
+        ${holeRows}
+      </div>
+      <div class="breakdown-section">
+        <div class="section-label" style="padding:0 0 4px;">Strafen (${fmtSigned(breakdown.penaltyPoints)})</div>
+        ${penaltyRows}
+      </div>
+      <div class="breakdown-section">
+        <div class="section-label" style="padding:0 0 4px;">Handicap (${fmtSigned(breakdown.handicapPoints)})</div>
+        ${handicapRows}
+      </div>
+      <div class="breakdown-section">
+        <div class="section-label" style="padding:0 0 4px;">Boni (${fmtSigned(breakdown.bonusPoints)})</div>
+        ${bonusRows}
+      </div>
+      <div class="breakdown-total-bar">
+        <span class="text-xs dim">
+          ${fmtSigned(breakdown.holePoints)} + ${fmtSigned(breakdown.penaltyPoints)} + ${fmtSigned(breakdown.handicapPoints)} + ${fmtSigned(breakdown.bonusPoints)}
+        </span>
+        <strong class="score-total">Gesamt ${fmtSigned(breakdown.total)}</strong>
+      </div>
+    `,
+    footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Schließen</button>`
+  });
+}
+
 function renderScorecardTab() {
   const root = $("#view-scorecard");
   const standings = computeStandings(state.room);
   const holes = getSortedHoles(state.room);
   const pid = effectivePlayerId();
-  const meRow = standings.find((r) => r.id === pid);
+  const meRow = standings.find((row) => row.id === pid);
 
   const kpis = meRow
     ? `<div class="kpi-grid">
@@ -2149,59 +2620,28 @@ function renderScorecardTab() {
          <div class="kpi-box"><div class="kpi-value">${meRow.crowns || 0}</div><div class="kpi-label">Kronen</div></div>
        </div>`
     : "";
-
-  const lbRows = standings.map((r) => {
+  const leaderboard = standings.map((row) => {
     let tag = "";
     if (isSwitched()) {
-      if (r.id === pid) tag = `<span class="text-xs text-gold">(aktiv)</span>`;
-      else if (r.id === state.playerId) tag = `<span class="text-xs dim">(Host)</span>`;
-    } else if (r.id === state.playerId) {
+      if (row.id === pid) tag = `<span class="text-xs text-gold">(aktiv)</span>`;
+      else if (row.id === state.playerId) tag = `<span class="text-xs dim">(Host)</span>`;
+    } else if (row.id === state.playerId) {
       tag = `<span class="text-xs dim">(du)</span>`;
     }
     return `
-      <div class="lb-row ${r.id === pid ? "is-me" : ""} ${r.rank === 1 ? "rank-1" : ""} ${r.paused ? "is-paused" : ""}">
-        <div class="lb-rank">${r.rank ?? "–"}</div>
+      <div class="lb-row ${row.id === pid ? "is-me" : ""} ${row.rank === 1 ? "rank-1" : ""} ${row.paused ? "is-paused" : ""}">
+        <div class="lb-rank">${row.rank ?? "–"}</div>
         <div>
-          <div class="lb-name">${escapeHtml(r.name)} ${tag}</div>
-          ${renderPlayerBadges(r)}
+          <div class="lb-name">${escapeHtml(row.name)} ${tag}</div>
+          ${renderPlayerBadges(row)}
         </div>
         <div class="lb-score-wrap">
-          <div class="lb-score ${r.totalScore < 0 ? "text-good" : r.totalScore > 0 ? "text-bad" : ""}">${formatScore(r.totalScore)}</div>
-          <div class="lb-sub">${r.lockedCount}/${holes.length} Löcher</div>
+          <div class="lb-score ${row.totalScore < 0 ? "text-good" : row.totalScore > 0 ? "text-bad" : ""}">${formatScore(row.totalScore)}</div>
+          <div class="lb-sub">${row.lockedCount}/${holes.length} Löcher</div>
         </div>
       </div>
     `;
   }).join("");
-
-  let matrixHtml = `<div class="empty-state">Noch keine Löcher für die Scorecard angelegt.</div>`;
-  if (holes.length > 0 && standings.length > 0) {
-    const headCells = holes.map((h) => `<th class="num" title="${escapeHtml(h.name)}">L${h.order}<div class="text-xs dim">P${h.par}</div></th>`).join("");
-    const bodyRows = standings.map((r) => {
-      const cells = holes.map((h) => {
-        const sc = h.scores?.[r.id];
-        if (!sc?.locked) return `<td class="num dim">–</td>`;
-        const cls = sc.effectiveScore < 0 ? "text-good" : sc.effectiveScore > 0 ? "text-bad" : "";
-        const crown = sc.crown ? "👑" : "";
-        const clickAttr = state.isHost ? `data-action="admin-edit-score" data-hole-id="${h.id}" data-player-id="${r.id}" style="cursor:pointer;"` : "";
-        return `<td class="num ${cls}" ${clickAttr}>${crown}${formatScore(sc.effectiveScore)}</td>`;
-      }).join("");
-      return `<tr>
-        <td><strong>${escapeHtml(r.name)}</strong></td>
-        ${cells}
-        <td class="num"><strong>${formatScore(r.totalScore)}</strong></td>
-      </tr>`;
-    }).join("");
-
-    matrixHtml = `
-      <div class="table-scroll">
-        <table class="info-table">
-          <thead><tr><th>Spieler</th>${headCells}<th class="num">Σ</th></tr></thead>
-          <tbody>${bodyRows}</tbody>
-        </table>
-      </div>
-      ${state.isHost ? `<p class="text-xs dim mt-2">Admin-Tipp: Tippe direkt auf einen eingetragenen Score, um ihn zu korrigieren.</p>` : ""}
-    `;
-  }
 
   root.innerHTML = `
     ${kpis}
@@ -2213,17 +2653,17 @@ function renderScorecardTab() {
         </div>
         <button type="button" class="btn btn-secondary btn-sm" data-action="drink-info">ⓘ Getränke</button>
       </div>
-      <div class="lb-list">${lbRows || `<div class="empty-state">Noch keine Spieler im Raum.</div>`}</div>
+      <div class="lb-list">${leaderboard || `<div class="empty-state">Noch keine Spieler im Raum.</div>`}</div>
     </div>
 
     <div class="card">
       <div class="card-header">
         <div>
           <h2 class="card-title">Scorecard</h2>
-          <p class="card-subtitle">Alle Löcher auf einen Blick</p>
+          <p class="card-subtitle">Löcher, Urteile, Handicap und Boni im Detail</p>
         </div>
       </div>
-      ${matrixHtml}
+      ${renderScorecardBreakdownTable()}
     </div>
   `;
 }
@@ -2264,6 +2704,7 @@ function renderRulesTab() {
             <div class="thumb-box">
               <span>👍 Aktueller Master: <strong>${escapeHtml(masterName)}</strong></span>
               <button type="button" class="btn btn-secondary btn-sm" data-action="thumb-rotate" data-uid="${entry.uid}">Weitergeben</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="handover-role" data-role-uid="${entry.uid}" data-holder-id="${escapeHtml(entry.thumbMasterId || "")}" data-role-label="Daumen-Master">Gezielt übergeben</button>
             </div>
           `;
         } else if (def.special === "buddies") {
@@ -2335,7 +2776,7 @@ function renderRulesTab() {
     </div>
   `;
 
-  // Gerichts-Historie (mit Admin-Undo!)
+  // Gerichts-Historie (mit Admin-Undo/Redo)
   const courtHistory = Object.entries(state.room.court?.history || {})
     .map(([id, h]) => ({ id, ...h }))
     .sort((a, b) => (b.ts || 0) - (a.ts || 0))
@@ -2346,7 +2787,7 @@ function renderRulesTab() {
       <div class="card-header">
         <div>
           <h2 class="card-title">Gerichts-Historie</h2>
-          <p class="card-subtitle">${state.isHost ? "Mit Admin-Undo bei Fehlurteilen" : "Zuletzt gefällte Urteile"}</p>
+          <p class="card-subtitle">${state.isHost ? "Mit Admin-Undo/Redo bei Fehlurteilen" : "Zuletzt gefällte Urteile"}</p>
         </div>
       </div>
       <div class="stack-sm">
@@ -2359,8 +2800,10 @@ function renderRulesTab() {
                     <strong>${escapeHtml(h.emoji || "⚖️")} ${escapeHtml(name)}: ${escapeHtml(h.label)}</strong>
                     <div class="text-xs dim">${escapeHtml(h.reason)} · ${formatTime(h.ts)}</div>
                   </div>
-                  ${state.isHost && !h.undone
-                    ? `<button type="button" class="btn btn-danger btn-sm" data-action="court-undo" data-history-id="${h.id}">Undo</button>`
+                  ${state.isHost
+                    ? `<button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-action="court-history-toggle" data-history-id="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">
+                         ${h.undone ? "Redo" : "Undo"}
+                       </button>`
                     : h.undone ? `<span class="badge">Rückgängig</span>` : ""}
                 </div>
               `;
@@ -2378,7 +2821,7 @@ function renderRulesTab() {
   ).join("");
 
   const allFeed = getSortedFeedEntries();
-  const feedHtml = buildFeedListHtml(allFeed.slice(0, 40));
+  const feedHtml = buildFeedListHtml(allFeed.slice(-40));
 
   // Admin-Panel
   let adminHtml = "";
@@ -2460,9 +2903,13 @@ function renderRulesTab() {
           <label class="switch"><input type="checkbox" data-setting-toggle="dresscodeEnabled" ${settings.dresscodeEnabled ? "checked" : ""} /><span class="switch-slider"></span></label>
         </div>
         <div class="switch-row">
-          <div class="switch-label"><strong>Fix-Strafen-Menü</strong><small>Verschütten / Klo / Zeugen</small></div>
+          <div class="switch-label"><strong>Fix-Strafen-Menü</strong><small>Verschütten / Klo / Zu spät am Loch</small></div>
           <label class="switch"><input type="checkbox" data-setting-toggle="fixPenaltiesEnabled" ${settings.fixPenaltiesEnabled ? "checked" : ""} /><span class="switch-slider"></span></label>
         </div>
+        ${settings.fixPenaltiesEnabled ? `
+          <button type="button" class="btn btn-secondary btn-block mt-2" data-action="open-fixed-penalty">
+            Fix-Strafe buchen (kein Glücksrad)
+          </button>` : ""}
         <div class="switch-row">
           <div class="switch-label"><strong>Route sperren</strong><small>Sperrt Löschen &amp; Verschieben von Pins</small></div>
           <label class="switch"><input type="checkbox" id="toggle-route-lock" ${state.room.meta.routeLocked ? "checked" : ""} /><span class="switch-slider"></span></label>
@@ -2529,6 +2976,11 @@ function bindEvents() {
   $("#btn-room-info").addEventListener("click", openRoomInfoModal);
   $("#btn-drink-info").addEventListener("click", () => openDrinkInfoModal(null));
   $("#btn-petz").addEventListener("click", () => {
+    if (!state.room?.court?.activeCase) {
+      state.courtOpenManual = false;
+      openReportViolationModal(getCourtModalDependencies());
+      return;
+    }
     state.courtOpenManual = true;
     state.dismissedCaseId = null;
     state.renderedCourtKey = null;
@@ -2559,6 +3011,68 @@ function bindEvents() {
     if (action === "close-modal") return closeModal();
     if (action === "open-room-info") return openRoomInfoModal();
     if (action === "open-live-feed") return openLiveFeedModal();
+    if (action === "set-feed-filter") {
+      const filter = el.dataset.filter;
+      liveFeedFilter = ["game", "scores", "court", "rules", "all"].includes(filter) ? filter : "game";
+      return refreshLiveFeedModalIfOpen(true);
+    }
+    if (action === "open-score-breakdown") {
+      return openScoreBreakdownModal(el.dataset.playerId);
+    }
+    if (action === "open-fixed-penalty" && state.isHost && getSettings().fixPenaltiesEnabled) {
+      return openFixedPenaltyModal(getCourtModalDependencies());
+    }
+    if (action === "open-hole-editor" && state.isHost) {
+      const holeId = el.dataset.holeId;
+      const hole = holeId ? { id: holeId, ...(state.room?.holes?.[holeId] || {}) } : null;
+      if (hole) return openHoleEditorModal(hole);
+      return;
+    }
+    if (action === "handover-role") {
+      const roleLabel = el.dataset.roleLabel || "Daumen-Master";
+      const roleUid = el.dataset.roleUid;
+      const rolePath = el.dataset.rolePath;
+      const holderId = el.dataset.holderId || "";
+      const availablePlayers = Object.fromEntries(
+        Object.entries(state.room?.players || {}).filter(([, player]) => player && !player.removed && !player.paused)
+      );
+      return openPlayerPickerModal({
+        title: `${roleLabel} weitergeben`,
+        subtitle: "Wer übernimmt die Rolle?",
+        excludeIds: holderId ? [holderId] : [],
+        confirmText: "Übergeben",
+        itemLabel: roleLabel,
+        onConfirmed: async (target) => {
+          try {
+            if (roleUid) {
+              let found = false;
+              const tx = await fb.runTransaction(roomRef("fifo/active"), (current) => {
+                const list = Array.isArray(current) ? current.map((item) => ({ ...item })) : [];
+                const rule = list.find((item) => item.uid === roleUid);
+                if (!rule) return;
+                found = true;
+                rule.thumbMasterId = target.id;
+                return list;
+              });
+              if (!tx.committed || !found) throw new Error("Die aktive Regel für die Rollenübergabe wurde nicht gefunden.");
+            } else if (rolePath) {
+              await fb.update(roomRef(rolePath), target.id);
+            } else {
+              throw new Error("Für diese Rollenübergabe fehlt ein Zielpfad.");
+            }
+            await addFeed("rule", `${roleLabel} an ${target.name} übergeben.`);
+            showToast(`${roleLabel} an ${target.name} übergeben`, "success");
+          } catch (error) {
+            console.error("Rollenübergabe fehlgeschlagen:", error);
+            showToast("Rolle konnte nicht übergeben werden.", "error");
+          }
+        }
+      }, {
+        room: { players: availablePlayers },
+        openModal,
+        closeModal
+      });
+    }
     if (action === "drink-info") { e.stopPropagation(); return openDrinkInfoModal(el.dataset.cat || null); }
     if (action === "logout-local") return logoutLocal();
     if (action === "copy-text") {
@@ -2604,8 +3118,13 @@ function bindEvents() {
       hideCourtOverlay();
       return;
     }
-    if (action === "court-undo" && state.isHost) {
-      await undoCourtHistory(el.dataset.historyId);
+    if (action === "court-history-toggle" && state.isHost) {
+      try {
+        await toggleHistoryEntryUndo(el.dataset.historyId, el.dataset.shouldUndo === "true");
+      } catch (error) {
+        console.error("Gerichts-Undo/Redo fehlgeschlagen:", error);
+        showToast("Undo/Redo konnte nicht gespeichert werden.", "error");
+      }
       return;
     }
 

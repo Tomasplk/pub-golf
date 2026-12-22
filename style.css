@@ -1174,3 +1174,345 @@ h1, h2, h3, h4, p { margin: 0; }
   color: var(--text);
   font-weight: 500;
 }
+/* ===== Golf-Flaggen & dezente Clubhouse-Gold-Akzente ===== */
+.golf-flag-svg {
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.42));
+}
+
+.golf-leaflet-flag {
+  background: transparent !important;
+  border: none !important;
+}
+
+.golf-route-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  background: none;
+  border: 0;
+  padding: 2px 4px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.golf-route-node .node-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text, #eef4f0);
+  max-width: 92px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.golf-route-node .node-sub {
+  font-size: 10px;
+  color: var(--text-secondary, #9db1a5);
+  font-variant-numeric: tabular-nums;
+}
+
+.hole-card.is-active {
+  border-color: var(--border-gold, rgba(216, 180, 78, 0.48));
+  background-image: radial-gradient(
+    ellipse at top right,
+    rgba(216, 180, 78, 0.06),
+    transparent 55%
+  );
+}
+
+.hole-drink-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #e9d28a;
+  font-weight: 600;
+}
+
+/* ===== Mini Live-Feed oben über der Karte (WhatsApp-Style) ===== */
+.modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mini-feed-card {
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  cursor: pointer;
+  border-left: 2px solid var(--border-gold, rgba(216, 180, 78, 0.45));
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.mini-feed-card:active {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.mini-feed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.mini-feed-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary, #96aaa0);
+  opacity: 0.78;
+}
+
+.mini-feed-item.is-latest {
+  color: var(--text, #eef4f0);
+  font-weight: 500;
+  opacity: 1;
+}
+
+.mini-feed-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-tag {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 1px 4px;
+  margin-right: 4px;
+  border-radius: 4px;
+  color: #e9d28a;
+  background: rgba(216, 180, 78, 0.14);
+  border: 1px solid rgba(216, 180, 78, 0.3);
+  vertical-align: middle;
+}
+
+.feed-filter-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.feed-filter-chip {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-secondary, #9fb2a7);
+  cursor: pointer;
+}
+
+.feed-filter-chip.is-active {
+  border-color: rgba(216, 180, 78, 0.65);
+  background: rgba(216, 180, 78, 0.16);
+  color: #f3dd92;
+}
+
+#live-feed-modal-list {
+  max-height: 55vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+
+/* ===== Bestätigungs-Overlay (liegt über normalen Modals) ===== */
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: rgba(4, 10, 7, 0.78);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.confirm-dialog {
+  width: 100%;
+  max-width: 380px;
+  border-radius: 16px;
+  background: #0f2018;
+  border: 1px solid rgba(216, 180, 78, 0.4);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  padding: 18px;
+}
+
+.confirm-title {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 700;
+  color: #f4f7f5;
+}
+
+.confirm-message {
+  margin: 0 0 16px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: #b7c9bf;
+}
+
+.confirm-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+.btn-gold {
+  background: #d8b44e;
+  color: #161205;
+  font-weight: 700;
+  border: 1px solid #f0d781;
+}
+
+.btn-danger-solid {
+  background: #9f2f2f;
+  color: #fff;
+  font-weight: 700;
+  border: 1px solid #d15c5c;
+}
+
+/* ===== Spieler-Auswahl fürs Weitergeben ===== */
+.player-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.player-pick-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text, #eef4f0);
+  text-align: left;
+  cursor: pointer;
+}
+
+.player-pick-btn.is-selected {
+  border-color: rgba(216, 180, 78, 0.8);
+  background: rgba(216, 180, 78, 0.13);
+}
+
+.player-pick-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(31, 157, 104, 0.25);
+  color: #8bf0c3;
+  flex-shrink: 0;
+}
+
+/* ===== Gerichts-Historie Undo / Redo ===== */
+.history-item.is-undone {
+  opacity: 0.55;
+}
+
+.history-item.is-undone .history-text {
+  text-decoration: line-through;
+}
+
+/* ===== Scorecard mit Aufschlüsselung ===== */
+.scorecard-wrap {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.scorecard-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.scorecard-table th,
+.scorecard-table td {
+  padding: 9px 7px;
+  text-align: center;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  white-space: nowrap;
+}
+
+.scorecard-table th.col-player,
+.scorecard-table td.col-player {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: #0d1d15;
+  text-align: left;
+  padding-left: 10px;
+  padding-right: 12px;
+  font-weight: 600;
+}
+
+.scorecard-row {
+  cursor: pointer;
+}
+
+.scorecard-row:active td {
+  background: rgba(216, 180, 78, 0.08);
+}
+
+.scorecard-sep {
+  border-left: 1px solid rgba(216, 180, 78, 0.22);
+}
+
+.score-under { color: #6ee7b7; font-weight: 700; }
+.score-over  { color: #f2a67a; font-weight: 600; }
+.score-hcp   { color: #f3dd92; font-weight: 600; }
+.score-bonus { color: #d8b44e; font-weight: 700; }
+.score-total { color: #fff; font-weight: 800; font-size: 13.5px; }
+
+.breakdown-section {
+  margin-bottom: 12px;
+}
+
+.breakdown-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 5px 0;
+  font-size: 12.5px;
+  border-bottom: 1px dashed rgba(255, 255, 255, 0.07);
+}
+
+.breakdown-total-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(216, 180, 78, 0.12);
+  border: 1px solid rgba(216, 180, 78, 0.45);
+  font-variant-numeric: tabular-nums;
+}
