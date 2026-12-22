@@ -4,13 +4,13 @@
 ========================================================= */
 
 export const DEFAULT_SETTINGS = {
-  fifoMaxRules: 2,            // 0 | 1 | 2 | 3
-  cardsEnabled: true,         // true | false
-  timeBombEnabled: true,      // nur wirksam wenn cardsEnabled === true
-  caddySwapEnabled: true,     // Hygiene-Option (Pool 1)
+  fifoMaxRules: 2,              // 0 | 1 | 2 | 3
+  cardsEnabled: true,           // true | false
+  timeBombEnabled: true,        // nur wirksam wenn cardsEnabled === true
+  caddySwapEnabled: true,       // Hygiene-Option (Pool 1)
   petzMode: "wheel_and_direct", // "wheel_and_direct" | "direct_only" | "off"
-  dresscodeEnabled: true,     // Admin-Schalter (-1)
-  fixPenaltiesEnabled: true   // Verschütten / Klo / Zeugen
+  dresscodeEnabled: true,       // Admin-Schalter (-1)
+  fixPenaltiesEnabled: true     // Verschütten / Klo / Zeugen
 };
 
 export const DRINK_CATEGORIES = {
@@ -129,6 +129,238 @@ export const TEST_HOLES = [
 ];
 
 /* =========================================================
+   ETAPPE 2: ALLE 21 FIFO-ZUSATZREGELN
+   Sprachregel-Limit: max. 1 Regel mit isLanguage === true
+========================================================= */
+export const FIFO_CATEGORY_LABELS = {
+  language: "Sprache",
+  drink: "Trinken",
+  action: "Aktion",
+  social: "Sozial",
+  behavior: "Verhalten"
+};
+
+export const FIFO_RULES = [
+  // 4 Sprachregeln (isLanguage: true -> max. 1 gleichzeitig aktiv)
+  {
+    id: "no_yes_no",
+    title: "Kein Ja / Nein",
+    category: "language",
+    isLanguage: true,
+    short: "„Ja“ und „Nein“ sind komplett tabu.",
+    detail: "Erlaubt sind Alternativen wie „Stimmt“, „Niemals“ oder Nicken/Kopfschütteln."
+  },
+  {
+    id: "no_numbers",
+    title: "Keine Zahlen",
+    category: "language",
+    isLanguage: true,
+    short: "Keine Zahlen laut aussprechen (auch kein „ein“, „zwei“, Uhrzeit).",
+    detail: "Umschreibt Mengen mit „ein paar“, „viele“ oder zeigt sie mit den Fingern."
+  },
+  {
+    id: "tabu_words",
+    title: "Tabu-Wörter",
+    category: "language",
+    isLanguage: true,
+    special: "tabu",
+    short: "3 verbotene Alltagswörter dürfen nicht fallen.",
+    detail: "Wer eines der aktiven Tabu-Wörter laut sagt, wird sofort gepetzt."
+  },
+  {
+    id: "no_names",
+    title: "Keine Namen",
+    category: "language",
+    isLanguage: true,
+    short: "Vornamen der Mitspieler sind verboten.",
+    detail: "Nutzt „Caddy“, „Chef“, „du“ oder lustige Spitznamen."
+  },
+
+  // 2 Spezial-Regeln mit Live-Mechanik
+  {
+    id: "thumb_master",
+    title: "Daumen-Master",
+    category: "action",
+    isLanguage: false,
+    special: "thumb",
+    short: "Der Daumen-Master legt seinen Daumen unauffällig an die Tischkante.",
+    detail: "Alle ziehen sofort nach — der Letzte wird gepetzt. Danach (oder per Button) rotiert der Daumen-Master weiter."
+  },
+  {
+    id: "drink_buddies",
+    title: "Trink-Buddies",
+    category: "social",
+    isLanguage: false,
+    special: "buddies",
+    short: "Zufällig ausgeloste Paare (bei ungerader Zahl ein Trio).",
+    detail: "Trinkt ein Buddy einen regulären Schluck, zieht der Partner mit einem kleinen Anstoß-Schluck nach (Alkoholfrei passt an)."
+  },
+
+  // 7 Trink-Regeln
+  {
+    id: "left_hand",
+    title: "Linke Hand Pflicht",
+    category: "drink",
+    isLanguage: false,
+    short: "Glas ausschließlich mit der schwachen Hand halten & trinken.",
+    detail: "Wer das Glas mit der starken Hand greift oder trinkt, löst Alarm aus. (Linkshänder nehmen rechts.)"
+  },
+  {
+    id: "pinky_up",
+    title: "Kleiner Finger hoch",
+    category: "drink",
+    isLanguage: false,
+    short: "Beim Trinken zeigt der kleine Finger edel nach oben.",
+    detail: "Golfclub-Etikette: vergisst jemand den abgespreizten Finger am Glas → Petzen!"
+  },
+  {
+    id: "eye_contact",
+    title: "Augenkontakt beim Anstoßen",
+    category: "drink",
+    isLanguage: false,
+    short: "Beim Anstoßen immer kurz in die Augen schauen.",
+    detail: "Wer beim Gläserklirren wegguckt oder aufs Handy starrt, kassiert eine Runde am Gericht."
+  },
+  {
+    id: "no_prost",
+    title: "Kein „Prost“",
+    category: "drink",
+    isLanguage: false,
+    short: "Das Wort „Prost“ (und „Zum Wohl“) darf nicht fallen.",
+    detail: "Sagt stattdessen „Gut Schlag!“, „Fore!“ oder stoßt schweigend an."
+  },
+  {
+    id: "coaster_rule",
+    title: "Glas auf Bierdeckel",
+    category: "drink",
+    isLanguage: false,
+    short: "Glas immer auf einem Bierdeckel/Untersetzer abstellen.",
+    detail: "Steht kein Deckel bereit, zählt eine Serviette oder die selbst gewählte Tischmarke."
+  },
+  {
+    id: "three_finger_grip",
+    title: "Drei-Finger-Griff",
+    category: "drink",
+    isLanguage: false,
+    short: "Glas nur mit höchstens 3 Fingern halten (nicht umklammern).",
+    detail: "Gilt bei jedem Schluck — Ausnahme: sehr schwere Maßkrüge (Admin-Ermessen)."
+  },
+  {
+    id: "put_glass_down",
+    title: "Abstellen nach Schluck",
+    category: "drink",
+    isLanguage: false,
+    short: "Nach jedem Schluck das Glas kurz vollständig abstellen.",
+    detail: "Ausnahme: Beim echten Hole-in-One (Exen) bleibt das Glas natürlich oben."
+  },
+
+  // 8 Aktions-, Sozial- & Verhaltensregeln
+  {
+    id: "no_pointing",
+    title: "Kein Fingerzeigen",
+    category: "action",
+    isLanguage: false,
+    short: "Mit dem Zeigefinger auf jemanden zeigen ist verboten.",
+    detail: "Zeigt nur mit der ganzen offenen Hand oder dem Ellbogen."
+  },
+  {
+    id: "butler",
+    title: "Der Butler",
+    category: "social",
+    isLanguage: false,
+    short: "Alles was überreicht wird mit „Sehr wohl“ oder „Danke, Chef“ quittieren.",
+    detail: "Gilt für Getränke, Bierdeckel, Karten oder Salzstangen vom Tisch."
+  },
+  {
+    id: "no_phone",
+    title: "Kein Handy (außer App)",
+    category: "behavior",
+    isLanguage: false,
+    short: "Kein Scrollen, TikTok oder WhatsApp am Tisch.",
+    detail: "Ausnahme: Pub-Golf-App bedienen oder ein gemeinsames Gruppenfoto."
+  },
+  {
+    id: "no_swearing",
+    title: "Kein Fluchen",
+    category: "behavior",
+    isLanguage: false,
+    short: "Klassische Schimpfwörter am Tisch sind gesperrt.",
+    detail: "Wut über den Score darf nur mit „Oh je!“, „Bunker!“ oder „Sapperlot!“ raus."
+  },
+  {
+    id: "no_elbows",
+    title: "Ellenbogen vom Tisch",
+    category: "behavior",
+    isLanguage: false,
+    short: "Keine Ellenbogen auf der Tischplatte abstützen.",
+    detail: "Klassische Benimm-Regel — kurz den Nachbarn erwischen reicht fürs Petzen."
+  },
+  {
+    id: "trex_arms",
+    title: "T-Rex-Arme",
+    category: "action",
+    isLanguage: false,
+    short: "Beim Trinken bleiben die Ellbogen eng am Körper.",
+    detail: "Keine weiten Armbewegungen beim Anheben des Glases."
+  },
+  {
+    id: "nod_before_sip",
+    title: "Kurzes Nicken vorm Trinken",
+    category: "action",
+    isLanguage: false,
+    short: "Vor jedem Trink-Start kurz zum Tisch nicken.",
+    detail: "Einmal höflich das Glas heben und nicken, erst danach ansetzen."
+  },
+  {
+    id: "no_crossed_legs",
+    title: "Beine nicht übereinanderschlagen",
+    category: "behavior",
+    isLanguage: false,
+    short: "Solange man sitzt & trinkt, bleiben beide Beine nebeneinander.",
+    detail: "Gilt ab dem ersten Griff ans Glas bis zum Abstellen."
+  }
+];
+
+export const TABU_PRESETS = [
+  ["Bier", "Trinken", "Glas"],
+  ["Alter", "Digger", "Bro"],
+  ["Geil", "Krass", "Party"],
+  ["Schluck", "Exen", "Shot"]
+];
+
+export function getFifoRule(ruleId) {
+  return FIFO_RULES.find((r) => r.id === ruleId) || null;
+}
+
+/* =========================================================
+   ETAPPE 2: 12-FELDER-GLÜCKSRAD & 4 DIREKT-BUTTONS
+   4× 0 direkte Punkte (2× Stamperl, 1× Freispruch, 1× Gelb)
+   4× +1 Punkt, 2× +2 Punkte, 2× Handicap +1
+   Ø direkte Punkte pro Dreh = 8 / 12 = 0,67
+========================================================= */
+export const WHEEL_SLICES = [
+  { id: "freispruch", label: "Freispruch", short: "Frei", emoji: "🍀", type: "free", value: 0, color: "#1d6e4a" },
+  { id: "plus1_a", label: "Strafe +1", short: "+1", emoji: "➕", type: "points", value: 1, color: "#7d5b18" },
+  { id: "stamperl_a", label: "Stamperl", short: "Shot", emoji: "🥃", type: "stamperl", value: 0, color: "#22537d" },
+  { id: "handicap_a", label: "Handicap +1", short: "Hcp +1", emoji: "⛳", type: "handicap", value: 1, color: "#185e58" },
+  { id: "plus1_b", label: "Strafe +1", short: "+1", emoji: "➕", type: "points", value: 1, color: "#7d5b18" },
+  { id: "plus2_a", label: "Strafe +2", short: "+2", emoji: "🔥", type: "points", value: 2, color: "#8d2c2c" },
+  { id: "yellow", label: "Gelbe Karte", short: "Gelb", emoji: "🟡", type: "yellow", value: 0, color: "#8c7212" },
+  { id: "plus1_c", label: "Strafe +1", short: "+1", emoji: "➕", type: "points", value: 1, color: "#7d5b18" },
+  { id: "stamperl_b", label: "Stamperl", short: "Shot", emoji: "🥃", type: "stamperl", value: 0, color: "#22537d" },
+  { id: "handicap_b", label: "Handicap +1", short: "Hcp +1", emoji: "⛳", type: "handicap", value: 1, color: "#185e58" },
+  { id: "plus1_d", label: "Strafe +1", short: "+1", emoji: "➕", type: "points", value: 1, color: "#7d5b18" },
+  { id: "plus2_b", label: "Strafe +2", short: "+2", emoji: "🔥", type: "points", value: 2, color: "#8d2c2c" }
+];
+
+export const DIRECT_PENALTIES = [
+  { id: "d_plus1", label: "+1 Punkt", type: "points", value: 1, emoji: "➕", cls: "btn-secondary" },
+  { id: "d_plus2", label: "+2 Punkte", type: "points", value: 2, emoji: "🔥", cls: "btn-danger" },
+  { id: "d_stamperl", label: "Stamperl", type: "stamperl", value: 0, emoji: "🥃", cls: "btn-primary" },
+  { id: "d_free", label: "Freispruch", type: "free", value: 0, emoji: "🍀", cls: "btn-secondary" }
+];
+
+/* =========================================================
    KRYPTOGRAFISCHE ZUFALLSFUNKTIONEN (PFLICHT)
 ========================================================= */
 export function cryptoRandomUint32() {
@@ -173,7 +405,7 @@ export function cryptoShuffle(list) {
 }
 
 export function generateRoomCode() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // ohne verwechselbare 0/O/1/I
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let suffix = "";
   for (let i = 0; i < 5; i += 1) {
     suffix += chars[cryptoRandInt(0, chars.length - 1)];
@@ -236,7 +468,7 @@ export function buildSipTableRows(drinkCategory, par, deckel) {
 }
 
 /* =========================================================
-   STANDARD-SPIELEROBJEKT (3-Phasen-Buckets schon angelegt!)
+   3-PHASEN-BUCKET-LOGIK & SPIELEROBJEKT
 ========================================================= */
 export function createEmptyBuckets() {
   return {
@@ -280,6 +512,83 @@ export function createPlayerRecord(name, isNonAlcoholic = false) {
     joinedAt: Date.now(),
     ...buckets
   };
+}
+
+export function getHolePreload(player) {
+  const a = player?.activeThisHole || {};
+  return (Number(a.cardHandicap) || 0) + (Number(a.wheelHandicap) || 0);
+}
+
+export function getPendingHandicap(player) {
+  const p = player?.pendingNextHole || {};
+  return (Number(p.cardHandicap) || 0) + (Number(p.wheelHandicap) || 0);
+}
+
+export function getAfterNextHandicap(player) {
+  return Number(player?.pendingAfterNext?.wheelHandicap) || 0;
+}
+
+/**
+ * Schiebt die 3 Schubladen eines Spielers exakt um 1 Loch weiter.
+ * Handicap +1 Verschiebungsregel: max. +1 wheelHandicap pro Loch.
+ */
+export function computeShiftedBuckets(player) {
+  const oldNext = player?.pendingNextHole || {};
+  const oldAfter = player?.pendingAfterNext || {};
+
+  const nextWheelRaw = Number(oldNext.wheelHandicap) || 0;
+  const activeWheel = Math.min(1, nextWheelRaw);
+  const wheelOverflowFromNext = Math.max(0, nextWheelRaw - 1);
+
+  const afterWheelRaw = (Number(oldAfter.wheelHandicap) || 0) + wheelOverflowFromNext;
+  const pendingWheel = Math.min(1, afterWheelRaw);
+  const pendingAfterWheel = Math.max(0, afterWheelRaw - 1);
+
+  return {
+    activeThisHole: {
+      cardHandicap: Number(oldNext.cardHandicap) || 0,
+      wheelHandicap: activeWheel,
+      cardBlocked: Boolean(oldNext.cardBlocked),
+      getraenkDiktator: oldNext.getraenkDiktator || null,
+      soloFluch: oldNext.soloFluch || null,
+      windschattenFrom: oldNext.windschattenFrom || null,
+      curses: []
+    },
+    pendingNextHole: {
+      cardHandicap: 0,
+      wheelHandicap: pendingWheel,
+      cardBlocked: false,
+      getraenkDiktator: null,
+      soloFluch: null,
+      windschattenFrom: null
+    },
+    pendingAfterNext: {
+      wheelHandicap: pendingAfterWheel
+    }
+  };
+}
+
+/**
+ * Erzeugt Zufallspaare für „Trink-Buddies“ (bei ungerader Zahl ein Trio).
+ */
+export function buildBuddyPairs(playerIds) {
+  const shuffled = cryptoShuffle(playerIds.filter(Boolean));
+  const groups = [];
+  let i = 0;
+  while (i < shuffled.length) {
+    if (shuffled.length - i === 3) {
+      groups.push(shuffled.slice(i, i + 3));
+      break;
+    }
+    if (shuffled.length - i === 1) {
+      if (groups.length > 0) groups[groups.length - 1].push(shuffled[i]);
+      else groups.push([shuffled[i]]);
+      break;
+    }
+    groups.push(shuffled.slice(i, i + 2));
+    i += 2;
+  }
+  return groups;
 }
 
 /* =========================================================
@@ -331,16 +640,6 @@ export function getSortedHoles(room) {
     .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
 }
 
-export function getHolePreload(player) {
-  const a = player?.activeThisHole || {};
-  return (Number(a.cardHandicap) || 0) + (Number(a.wheelHandicap) || 0);
-}
-
-export function getPendingHandicap(player) {
-  const p = player?.pendingNextHole || {};
-  return (Number(p.cardHandicap) || 0) + (Number(p.wheelHandicap) || 0);
-}
-
 export function computeStandings(room) {
   const settings = { ...DEFAULT_SETTINGS, ...(room?.settings || {}) };
   const holes = getSortedHoles(room);
@@ -388,7 +687,6 @@ export function computeStandings(room) {
     return String(a.name).localeCompare(String(b.name), "de");
   });
 
-  // Plätze mit Gleichstand berechnen
   let currentRank = 0;
   let lastKey = null;
   let activeIdx = 0;
