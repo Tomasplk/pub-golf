@@ -125,7 +125,7 @@ export const WHEEL_VIOLATION_PRESETS = [
   {
     id: "rule_speech",
     label: "Sprach- / Wortregel verletzt",
-    hint: "z. B. Ja/Nein, Zahlen, Namen oder Tabu-Wort",
+    hint: "z. B. Siezen, Ja/Nein, Zahlen, Namen oder Tabu-Wort",
     kind: "wheel"
   },
   {
@@ -147,12 +147,6 @@ export const WHEEL_VIOLATION_PRESETS = [
     kind: "wheel"
   },
   {
-    id: "witness_proof",
-    label: "Zeugen- / Beweis-Verstoß",
-    hint: "Schluck oder Regel ohne Zeugen",
-    kind: "wheel"
-  },
-  {
     id: "other_wheel",
     label: "Sonstiger Verstoß (Glücksrad)…",
     hint: "Kurzen Grund eingeben",
@@ -162,8 +156,10 @@ export const WHEEL_VIOLATION_PRESETS = [
 ];
 
 export const FIXED_PENALTIES = [
-  { id: "spill", label: "Verschütten", points: 1, handicap: 0, kind: "fixed" },
-  { id: "toilet_unallowed", label: "Klo-Pause (unerlaubt)", points: 1, handicap: 0, kind: "fixed" },
+  { id: "spill_1", label: "Verschütten (Pfütze / kleiner Rest)", points: 1, handicap: 0, kind: "fixed" },
+  { id: "spill_2", label: "Verschütten (halbes Glas)", points: 2, handicap: 0, kind: "fixed" },
+  { id: "toilet_with_glass", label: "Klo-Pause mit Glas", points: 2, handicap: 0, kind: "fixed" },
+  { id: "witness_missing", label: "Zeugen-Pflicht verletzt (heimlich trinken)", points: 2, handicap: 0, kind: "fixed" },
   { id: "late_hole", label: "Zu spät am Loch", points: 1, handicap: 0, kind: "fixed" }
 ];
 
@@ -196,8 +192,9 @@ export const TEST_HOLES = [
 ];
 
 /* =========================================================
-   ETAPPE 2: ALLE 21 FIFO-ZUSATZREGELN
-   Sprachregel-Limit: max. 1 Regel mit isLanguage === true
+   ETAPPE 2: ALLE 22 FIFO-ZUSATZREGELN
+   5 Sprachregeln — mehrere Sprachregeln gleichzeitig erlaubt.
+   Pro Spieler, Regel & Loch gilt: max. 2× strafbar.
 ========================================================= */
 export const FIFO_CATEGORY_LABELS = {
   language: "Sprache",
@@ -207,8 +204,10 @@ export const FIFO_CATEGORY_LABELS = {
   behavior: "Verhalten"
 };
 
+export const MAX_VIOLATIONS_PER_RULE_PER_HOLE = 2;
+
 export const FIFO_RULES = [
-  // 4 Sprachregeln (isLanguage: true -> max. 1 gleichzeitig aktiv)
+  // 5 Sprachregeln (mehrere gleichzeitig erlaubt)
   {
     id: "no_yes_no",
     title: "Kein Ja / Nein",
@@ -231,7 +230,7 @@ export const FIFO_RULES = [
     category: "language",
     isLanguage: true,
     special: "tabu",
-    short: "3 verbotene Alltagswörter dürfen nicht fallen.",
+    short: "3–4 verbotene Alltagswörter dürfen nicht fallen.",
     detail: "Wer eines der aktiven Tabu-Wörter laut sagt, wird sofort gepetzt."
   },
   {
@@ -240,7 +239,15 @@ export const FIFO_RULES = [
     category: "language",
     isLanguage: true,
     short: "Vornamen der Mitspieler sind verboten.",
-    detail: "Nutzt „Caddy“, „Chef“, „du“ oder lustige Spitznamen."
+    detail: "Nutzt „Caddy“, „Chef“, „Sie“ oder lustige Spitznamen."
+  },
+  {
+    id: "siezen",
+    title: "Siezen",
+    category: "language",
+    isLanguage: true,
+    short: "Alle Mitspieler müssen strikt gesiezt werden.",
+    detail: "Wer „du“, „dich“, „dir“ oder „dein“ zu einem Mitspieler sagt, wird gepetzt."
   },
 
   // 2 Spezial-Regeln mit Live-Mechanik
@@ -721,6 +728,46 @@ export function getSortedHoles(room) {
     .sort((a, b) => (a.number ?? a.order ?? 999) - (b.number ?? b.order ?? 999));
 }
 
+export function getCurrentRuleHoleId(room) {
+  const holes = getSortedHoles(room);
+  const currentId = room?.meta?.currentHoleId;
+  if (currentId && room?.holes?.[currentId] && !room.holes[currentId].evaluated) {
+    return currentId;
+  }
+  const firstOpen = holes.find((h) => !h.evaluated);
+  if (firstOpen) return firstOpen.id;
+  if (holes.length > 0) return holes[holes.length - 1].id;
+  return "pre_game";
+}
+
+export function countPlayerRuleViolationsAtHole(room, playerId, ruleKey, holeId) {
+  if (!room || !playerId || !ruleKey || !holeId) return 0;
+  const historyMap = room?.court?.history || {};
+  let count = 0;
+
+  for (const entry of Object.values(historyMap)) {
+    if (!entry || entry.undone) continue;
+    if (entry.resolutionType === "fixed" || entry.kind === "fixed") continue;
+    const entryPid = entry.accusedId || entry.playerId;
+    if (entryPid === playerId && entry.ruleKey === ruleKey && entry.holeId === holeId) {
+      count += 1;
+    }
+  }
+
+  const activeCase = room?.court?.activeCase;
+  if (
+    activeCase &&
+    ["pending", "spinning"].includes(activeCase.status) &&
+    activeCase.accusedId === playerId &&
+    activeCase.ruleKey === ruleKey &&
+    activeCase.holeId === holeId
+  ) {
+    count += 1;
+  }
+
+  return count;
+}
+
 export function computePlayerScoreBreakdown(room, playerId) {
   const holes = getSortedHoles(room);
   const player = room?.players?.[playerId] || {};
@@ -750,6 +797,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
         name: hole.name || "Loch",
         status: "open",
         points: null,
+        preloadApplied: 0,
         detail: "offen"
       });
       continue;
@@ -761,33 +809,38 @@ export function computePlayerScoreBreakdown(room, playerId) {
     let preloadApplied = Number(entry?.preloadApplied) || 0;
     if (typeof entry === "number") {
       points = entry;
-      detail = points > 0 ? `+${points}` : `${points}`;
+      preloadApplied = 0;
+      detail = formatScore(points);
     } else if (entry.effectiveScore != null) {
       points = Number(entry.effectiveScore) || 0;
-      detail = entry.skipped
-        ? `Skip (${formatScore(points)})`
-        : `${entry.actualSips != null ? `${entry.actualSips} Schluck → ` : ""}${formatScore(points)}`;
-
-      const undoneAppliedHandicaps = (entry.wheelHandicapHistoryIds || [])
-        .filter((id) => !historyById.has(id) || historyById.get(id).undone).length;
-      if (
-        undoneAppliedHandicaps > 0 &&
-        !entry.skipped &&
-        !entry.fullSpill &&
-        !entry.deliberateSpill
-      ) {
-        preloadApplied = Math.max(0, preloadApplied - undoneAppliedHandicaps);
-        points = calcHoleDrinkScore({
-          actualSips: entry.actualSips,
-          preloadApplied,
-          par: hole.par,
-          deckel: hole.deckel,
-          drinkCategory: hole.drinkCategory,
-          hasGegenwind: Boolean(entry.hasGegenwind)
-        });
-        detail = `${entry.actualSips ?? "?"} Schluck → ${formatScore(points)}`;
+      if (entry.deliberateSpill) {
+        preloadApplied = 0;
+        detail = `Absichtlich umgeworfen (${formatScore(points)})`;
+      } else if (entry.fullSpill) {
+        preloadApplied = 0;
+        detail = `Volles Glas verschüttet (${formatScore(points)})`;
+      } else if (entry.skipped) {
+        preloadApplied = 0;
+        detail = `Skip (${formatScore(points)})`;
+      } else {
+        const undoneAppliedHandicaps = (entry.wheelHandicapHistoryIds || [])
+          .filter((id) => !historyById.has(id) || historyById.get(id).undone).length;
+        if (undoneAppliedHandicaps > 0) {
+          preloadApplied = Math.max(0, preloadApplied - undoneAppliedHandicaps);
+          points = calcHoleDrinkScore({
+            actualSips: entry.actualSips,
+            preloadApplied,
+            par: hole.par,
+            deckel: hole.deckel,
+            drinkCategory: hole.drinkCategory,
+            hasGegenwind: Boolean(entry.hasGegenwind)
+          });
+        }
+        const hcpSuffix = preloadApplied > 0 ? ` · inkl. +${preloadApplied} ⛳ Hcp` : "";
+        detail = `${entry.actualSips != null ? `${entry.actualSips} Schluck → ` : ""}${formatScore(points)}${hcpSuffix}`;
       }
     } else if (entry.skipped) {
+      preloadApplied = 0;
       points = Number(entry.points ?? entry.score ?? 0);
       detail = `Skip (${formatScore(points)})`;
     } else if (entry.points != null) {
@@ -863,7 +916,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
     bonusItems.push({ label: "Dresscode-Bonus", points: -1 });
   }
 
-  // Wheel-Handicaps wirken über den Lochscore und werden nicht doppelt addiert.
+  // Wheel-Handicaps wirken ausschließlich direkt über den Lochscore (kein Doppelzählen).
   const handicapPoints = 0;
   const courtCount = activeHistory.length;
   const total = holePoints + penaltyPoints + handicapPoints + bonusPoints;
@@ -900,7 +953,7 @@ export function computeStandings(room) {
           lockedCount += 1;
           const scoreItem = breakdown.holeItems.find((item) => item.holeId === h.id);
           const preloadApplied = scoreItem?.preloadApplied ?? sc.preloadApplied;
-          if (!sc.skipped && !sc.fullSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(preloadApplied) || 0) === 0) {
+          if (!sc.skipped && !sc.fullSpill && !sc.deliberateSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(preloadApplied) || 0) === 0) {
             holeInOnes += 1;
           }
         }

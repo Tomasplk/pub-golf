@@ -10,11 +10,14 @@ import {
   WHEEL_SLICES,
   WHEEL_VIOLATION_PRESETS,
   FIXED_PENALTIES,
+  MAX_VIOLATIONS_PER_RULE_PER_HOLE,
   cryptoPick,
   cryptoRandInt,
   getDrinkMeta,
+  getCurrentRuleHoleId,
+  countPlayerRuleViolationsAtHole,
   escapeHtml
-} from "./data.js";
+} from "./data.js?v=20261222b";
 
 let activeConfirmResolve = null;
 
@@ -171,17 +174,22 @@ export function openPlayerPickerModal({
 
 function getWheelViolationOptions(state) {
   const activeRulesRaw = state.room?.fifo?.active || state.room?.activeRules || state.room?.fifoRules || [];
-  const activeRules = Array.isArray(activeRulesRaw) ? activeRules : Object.values(activeRulesRaw);
+  const activeRules = Array.isArray(activeRulesRaw) ? activeRulesRaw : Object.values(activeRulesRaw);
 
+  const seenKeys = new Set();
   const activeItems = activeRules
     .filter(Boolean)
     .map((rule) => {
-      const definition = FIFO_RULES.find((item) => item.id === (rule.ruleId || rule.id)) || rule;
-      if (!definition.title) return null;
-      const id = rule.id || rule.ruleId || definition.id || definition.title;
+      const ruleId = rule.ruleId || rule.id;
+      const definition = FIFO_RULES.find((item) => item.id === ruleId) || rule;
+      if (!definition?.title) return null;
+      const key = `fifo:${definition.id || ruleId}`;
+      if (seenKeys.has(key)) return null;
+      seenKeys.add(key);
       return {
-        value: `active:${id}`,
+        value: `active:${definition.id || ruleId}`,
         label: definition.title,
+        ruleKey: key,
         kind: "wheel",
         requiresNote: false
       };
@@ -190,6 +198,7 @@ function getWheelViolationOptions(state) {
 
   const presetItems = WHEEL_VIOLATION_PRESETS.map((violation) => ({
     value: `preset:${violation.id}`,
+    ruleKey: `preset:${violation.id}`,
     label: violation.label,
     kind: "wheel",
     requiresNote: Boolean(violation.requiresNote)
@@ -219,10 +228,26 @@ export function openReportViolationModal({
     throw new TypeError("openReportViolationModal benötigt die App-Abhängigkeiten.");
   }
 
-  const players = getRoomPlayersArray();
+  const players = getRoomPlayersArray().filter((player) => !player.removed && !player.paused);
+  if (!players.length) {
+    openModal({
+      title: "Verstoß melden (Glücksrad)",
+      bodyHtml: `<div class="empty-state">Aktuell keine aktiven Spieler verfügbar.</div>`,
+      footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Schließen</button>`
+    });
+    return;
+  }
+
+  const holeId = getCurrentRuleHoleId(state.room);
+  const currentHole = state.room?.holes?.[holeId];
+  const holeLabel = currentHole
+    ? `Loch ${currentHole.number ?? currentHole.order}: ${currentHole.name}`
+    : "Vor Turnierstart";
+
   const { activeItems, presetItems } = getWheelViolationOptions(state);
+  const allItems = [...activeItems, ...presetItems];
   const playerOptions = players
-    .map((player) => `<option value="${escapeHtml(player.id)}">${escapeHtml(player.name)}</option>`)
+    .map((player) => `<option value="${escapeHtml(player.id)}">${escapeHtml(player.name)}${hasActiveYellowCard(player.id) ? " (🟡 Gelbe Karte)" : ""}</option>`)
     .join("");
 
   const activeGroup = activeItems.length
@@ -239,9 +264,10 @@ export function openReportViolationModal({
   openModal({
     title: "Verstoß melden (Glücksrad)",
     bodyHtml: `
-      <div class="text-xs dim" style="margin-bottom:12px;">
-        Hier stehen nur Verstöße für das Glücksrad. Bei aktiver Gelber Karte gibt es statt Rad direkt +2 Punkte.
-        Fix-Strafen (z. B. Verschütten) und Boni (z. B. Dresscode) liegen im separaten Admin-Menü.
+      <div class="text-xs dim" style="margin-bottom:10px;">
+        Hier stehen nur Verstöße für das Glücksrad (Limit: <strong>max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel &amp; Loch</strong>).
+        Bei aktiver Gelber Karte gibt es statt Rad direkt +2 Punkte.
+        Fix-Strafen liegen im separaten Admin-Menü.
       </div>
       <label class="field-label" for="report-player">Wen hat's erwischt?</label>
       <select id="report-player" class="input">${playerOptions}</select>
@@ -250,9 +276,11 @@ export function openReportViolationModal({
       <select id="report-reason" class="input">${activeGroup}${presetGroup}</select>
 
       <div id="report-note-wrap" style="display:none;margin-top:10px;">
-        <label class="field-label" for="report-note">Kurze Beschreibung</label>
+        <label class="field-label" for="report-note">Kurze Beschreibung (Pflichtfeld)</label>
         <input id="report-note" type="text" class="input" maxlength="80" placeholder="z. B. Glas nicht abgestellt" />
       </div>
+
+      <div id="report-limit-box" class="report-status-box mt-2"></div>
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
@@ -260,63 +288,107 @@ export function openReportViolationModal({
     `
   });
 
+  const playerEl = document.getElementById("report-player");
   const reasonEl = document.getElementById("report-reason");
   const noteWrap = document.getElementById("report-note-wrap");
+  const noteEl = document.getElementById("report-note");
+  const limitBox = document.getElementById("report-limit-box");
   const submitBtn = document.getElementById("report-submit-btn");
-  const syncNoteVisibility = () => {
-    const selected = [...activeItems, ...presetItems].find((item) => item.value === reasonEl?.value);
-    if (noteWrap) noteWrap.style.display = selected?.requiresNote ? "block" : "none";
+  const getSelectionState = () => {
+    const target = players.find((player) => player.id === playerEl?.value) || null;
+    const picked = allItems.find((item) => item.value === reasonEl?.value) || null;
+    const note = noteEl?.value?.trim() || "";
+    const effectiveRuleKey = picked?.requiresNote
+      ? (note ? `custom:${note.toLowerCase().replace(/\s+/g, " ")}` : null)
+      : (picked?.ruleKey || null);
+    const count = target && effectiveRuleKey
+      ? countPlayerRuleViolationsAtHole(state.room, target.id, effectiveRuleKey, holeId)
+      : 0;
+    const limitReached = Boolean(effectiveRuleKey && count >= MAX_VIOLATIONS_PER_RULE_PER_HOLE);
+    const missingNote = Boolean(picked?.requiresNote && !note);
+    const yellowActive = target ? hasActiveYellowCard(target.id) : false;
+    return { target, picked, note, effectiveRuleKey, count, limitReached, missingNote, yellowActive };
   };
-  reasonEl?.addEventListener("change", syncNoteVisibility);
-  syncNoteVisibility();
+
+  const syncReportState = () => {
+    const sel = getSelectionState();
+    if (noteWrap) noteWrap.style.display = sel.picked?.requiresNote ? "block" : "none";
+    if (limitBox) {
+      limitBox.classList.remove("is-limit", "is-yellow");
+      if (sel.limitReached) {
+        limitBox.classList.add("is-limit");
+        limitBox.innerHTML = `<strong>Limit erreicht (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})</strong> · ${escapeHtml(holeLabel)}: Dieser Spieler darf für diese Regel hier nicht erneut bestraft werden.`;
+      } else if (sel.missingNote) {
+        limitBox.textContent = "Bitte gib eine kurze Beschreibung für den sonstigen Verstoß ein.";
+      } else if (sel.yellowActive) {
+        limitBox.classList.add("is-yellow");
+        limitBox.innerHTML = `<strong>🟡 Gelbe Karte aktiv</strong> → direkt +2 Punkte statt Rad · ${escapeHtml(holeLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
+      } else {
+        limitBox.textContent = `${holeLabel} · Verstöße für diese Regel: ${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE}`;
+      }
+    }
+    if (submitBtn) {
+      submitBtn.disabled = !sel.target || !sel.picked || sel.limitReached || sel.missingNote;
+      submitBtn.textContent = sel.yellowActive ? "+2 einloggen" : "Alarm auslösen";
+    }
+  };
+
+  playerEl?.addEventListener("change", syncReportState);
+  reasonEl?.addEventListener("change", syncReportState);
+  noteEl?.addEventListener("input", syncReportState);
+  syncReportState();
 
   submitBtn?.addEventListener("click", async () => {
-    const targetId = document.getElementById("report-player")?.value;
-    const rawValue = reasonEl?.value || "";
-    const note = document.getElementById("report-note")?.value?.trim() || "";
-    const target = players.find((player) => player.id === targetId);
-    if (!target || !rawValue) return;
+    const sel = getSelectionState();
+    if (!sel.target || !sel.picked || sel.limitReached || sel.missingNote) return;
 
-    const picked = [...activeItems, ...presetItems].find((item) => item.value === rawValue);
-    if (!picked) return;
-
-    const label = picked.requiresNote && note ? note : picked.label;
-    const yellowActive = hasActiveYellowCard(target.id);
+    const label = sel.picked.requiresNote ? sel.note : sel.picked.label;
     const confirmed = await confirmAction({
-      title: yellowActive ? "Gelbe Karte aktiv" : "Gerichts-Alarm starten?",
-      message: yellowActive
-        ? `${target.name} hat eine Gelbe Karte — statt Glücksrad gibt es sofort +2 Punkte für „${label}“. Einloggen?`
-        : `Willst du „${label}“ gegen ${target.name} melden und das Gericht/Glücksrad auslösen?`,
-      confirmText: yellowActive ? "+2 einloggen" : "Alarm auslösen",
+      title: sel.yellowActive ? "Gelbe Karte aktiv" : "Gerichts-Alarm starten?",
+      message: sel.yellowActive
+        ? `${sel.target.name} hat eine Gelbe Karte — statt Glücksrad gibt es sofort +2 Punkte für „${label}“. Einloggen?`
+        : `Willst du „${label}“ gegen ${sel.target.name} melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch) und das Glücksrad auslösen?`,
+      confirmText: sel.yellowActive ? "+2 einloggen" : "Alarm auslösen",
       cancelText: "Abbrechen",
       danger: true
     });
     if (!confirmed) return;
 
+    const latestCount = countPlayerRuleViolationsAtHole(state.room, sel.target.id, sel.effectiveRuleKey, holeId);
+    if (sel.effectiveRuleKey && latestCount >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
+      syncReportState();
+      return;
+    }
+
     closeModal();
-    if (yellowActive) {
+    if (sel.yellowActive) {
       await bookCourtHistoryEntry({
-        playerId: target.id,
-        playerName: target.name,
+        playerId: sel.target.id,
+        playerName: sel.target.name,
         reason: `${label} (Gelbe Karte)`,
         kind: "yellow_card_hit",
         points: 2,
         handicap: 0,
-        clearsYellowCard: true
+        clearsYellowCard: true,
+        ruleKey: sel.effectiveRuleKey,
+        holeId
       });
       return;
     }
 
     await triggerWheelCourtCase({
-      targetId: target.id,
-      targetName: target.name,
+      targetId: sel.target.id,
+      targetName: sel.target.name,
       reason: label,
-      kind: "wheel"
+      kind: "wheel",
+      ruleKey: sel.effectiveRuleKey,
+      holeId
     });
   });
 }
 
 export function openFixedPenaltyModal({
+  state,
   getRoomPlayersArray,
   openModal,
   closeModal,
@@ -331,16 +403,18 @@ export function openFixedPenaltyModal({
     throw new TypeError("openFixedPenaltyModal benötigt die App-Abhängigkeiten.");
   }
 
-  const players = getRoomPlayersArray();
+  const players = getRoomPlayersArray().filter((player) => !player.removed);
+  const holeId = state?.room ? getCurrentRuleHoleId(state.room) : "pre_game";
   openModal({
     title: "Fix-Strafe buchen (kein Rad)",
     bodyHtml: `
       <div class="text-xs dim" style="margin-bottom:12px;">
         Wird direkt ohne Alarm und ohne Glücksrad in der Gerichts-Historie verbucht.
+        <br />Hinweis: Volles Glas versehentlich (Deckel) oder absichtlich umgeworfen (Deckel + 3) ersetzt den Loch-Score — das setzt du über <strong>„Admin: Score korrigieren“</strong> am Loch.
       </div>
       <label class="field-label" for="fixed-player">Spieler</label>
       <select id="fixed-player" class="input">
-        ${players.map((player) => `<option value="${escapeHtml(player.id)}">${escapeHtml(player.name)}</option>`).join("")}
+        ${players.map((player) => `<option value="${escapeHtml(player.id)}">${escapeHtml(player.name)}${player.paused ? " (pausiert)" : ""}</option>`).join("")}
       </select>
 
       <label class="field-label" for="fixed-type" style="margin-top:10px;">Fix-Strafe</label>
@@ -378,7 +452,9 @@ export function openFixedPenaltyModal({
       reason: penalty.label,
       kind: "fixed",
       points: penalty.points,
-      handicap: penalty.handicap || 0
+      handicap: penalty.handicap || 0,
+      ruleKey: `fixed:${penalty.id}`,
+      holeId
     });
   });
 }
@@ -479,7 +555,6 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
   const rows = Math.ceil(count / 4);
   const height = Math.max(155, rows * rowHeight + 36);
 
-  // Serpentinen-Layout: bis zu 4 Löcher pro Reihe
   const points = holes.map((h, i) => {
     const row = Math.floor(i / 4);
     const colRaw = i % 4;
@@ -493,7 +568,6 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
     return { x, y, hole: h };
   });
 
-  // Geschwungener Fairway-Pfad
   let pathD = `M ${points[0].x} ${points[0].y}`;
   for (let i = 1; i < points.length; i += 1) {
     const prev = points[i - 1];
@@ -506,7 +580,9 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
     .map(({ x, y, hole }) => {
       const isSelected = hole.id === expandedHoleId;
       const hasPin = typeof hole.lat === "number" && typeof hole.lng === "number";
-      const shortName = hole.name.length > 13 ? `${hole.name.slice(0, 12)}…` : hole.name;
+      const safeName = String(hole.name || "Loch");
+      const shortName = safeName.length > 13 ? `${safeName.slice(0, 12)}…` : safeName;
+      const categoryLabel = hole.category || getDrinkMeta(hole.drinkCategory).label;
       const status = hole.evaluated ? "done" : isSelected ? "active" : "upcoming";
       const flag = buildGolfFlagSvg(hole.order ?? hole.number ?? "", status, {
         isCurrentPlayer: Boolean(hole.checkIns?.[myPid])
@@ -517,7 +593,7 @@ export function buildCourseSvg(holes, expandedHoleId, myPid) {
           <g transform="translate(${x - 23} ${y - 27})">${flag}</g>
           ${hasPin ? `<circle cx="${x + 14}" cy="${y - 14}" r="4.5" fill="#48a9ff" stroke="#08110c" stroke-width="1.5" />` : ""}
           <text x="${x}" y="${y + 34}" text-anchor="middle" fill="#dce7e1" font-size="11" font-weight="600">${escapeHtml(shortName)}</text>
-          <text x="${x}" y="${y + 47}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(getDrinkMeta(hole.drinkCategory).label)} · P${hole.par}</text>
+          <text x="${x}" y="${y + 47}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(categoryLabel)} · P${hole.par}</text>
         </g>
       `;
     })
@@ -684,27 +760,15 @@ export function locateUserOnMap(onResult, onError) {
 }
 
 /* =========================================================
-   FIFO-REGEL-AUSWAHLLOGIK (SPRACHREGEL-LIMIT = MAX. 1)
+   FIFO-REGEL-AUSWAHLLOGIK (OHNE SPRACHREGEL-LIMIT)
 ========================================================= */
 export function pickNextFifoRule(activeRules = [], maxSlots = 2) {
   if (maxSlots <= 0) return { error: "FIFO-Regeln sind im Setup auf 0 (Aus) gestellt." };
 
   const current = Array.isArray(activeRules) ? activeRules : [];
-  // Welche Regeln bleiben erhalten, falls der älteste Slot rausfliegt?
-  const remaining = current.length >= maxSlots ? current.slice(current.length - maxSlots + 1) : current;
-  const remainingIds = new Set(remaining.map((r) => r.ruleId));
   const currentIds = new Set(current.map((r) => r.ruleId));
 
-  const languageStillActive = remaining.some((entry) => {
-    const def = FIFO_RULES.find((r) => r.id === entry.ruleId);
-    return Boolean(def?.isLanguage);
-  });
-
-  const candidates = FIFO_RULES.filter((r) => {
-    if (currentIds.has(r.id) || remainingIds.has(r.id)) return false;
-    if (languageStillActive && r.isLanguage) return false;
-    return true;
-  });
+  const candidates = FIFO_RULES.filter((r) => !currentIds.has(r.id));
 
   const chosen = cryptoPick(candidates);
   if (!chosen) return { error: "Keine freie Zusatzregel mehr verfügbar." };
@@ -719,16 +783,6 @@ export function canAddManualFifoRule(ruleId, activeRules = [], maxSlots = 2) {
   const current = Array.isArray(activeRules) ? activeRules : [];
   if (current.some((r) => r.ruleId === ruleId)) {
     return { ok: false, reason: "Diese Regel ist bereits aktiv." };
-  }
-
-  const remaining = current.length >= maxSlots ? current.slice(current.length - maxSlots + 1) : current;
-  const languageStillActive = remaining.some((entry) => {
-    const d = FIFO_RULES.find((r) => r.id === entry.ruleId);
-    return Boolean(d?.isLanguage);
-  });
-
-  if (def.isLanguage && languageStillActive) {
-    return { ok: false, reason: "Max. 1 Sprachregel gleichzeitig aktiv (erst entfernen oder warten)." };
   }
 
   return { ok: true, rule: def };
