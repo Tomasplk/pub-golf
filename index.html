@@ -1,1 +1,211 @@
-Pub Golf Test
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f241c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Pub Golf" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Pub Golf Turnier</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
+  <div id="pulse-overlay" class="pulse-overlay" aria-hidden="true"></div>
+
+  <!-- Globales Live-Banner (Angriff, Bombe, Alarm, Loch-Sieg) -->
+  <div id="banner-root" class="banner-root" aria-live="polite"></div>
+
+  <!-- Toast-Meldungen -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <!-- =========================
+       AUTH / LOBBY SCREEN
+  ========================== -->
+  <main id="auth-screen" class="auth-screen">
+    <div class="auth-container">
+      <div class="brand-hero">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 21V4" />
+            <path d="M5 5l11 4-11 4" />
+            <path d="M3 21h10" />
+            <circle cx="17.5" cy="18.5" r="2.2" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">Pub Golf</h1>
+          <p class="brand-subtitle">Live-Turnier &amp; Scorecard</p>
+        </div>
+      </div>
+
+      <div class="card card-glass">
+        <div class="segmented" role="tablist" aria-label="Einstieg wählen">
+          <button type="button" class="seg-btn active" data-auth-tab="join" role="tab" aria-selected="true">Beitreten</button>
+          <button type="button" class="seg-btn" data-auth-tab="create" role="tab" aria-selected="false">Erstellen</button>
+          <button type="button" class="seg-btn" data-auth-tab="host" role="tab" aria-selected="false">Host-PIN</button>
+        </div>
+
+        <!-- Beitreten -->
+        <form id="form-join" class="stack mt-3" autocomplete="off">
+          <div class="field">
+            <label for="join-code">Raum-Code</label>
+            <input id="join-code" class="input input-code" type="text" placeholder="z. B. PG-7K4M9" maxlength="16" autocapitalize="characters" spellcheck="false" required />
+          </div>
+          <div class="field">
+            <label for="join-name">Dein Name</label>
+            <input id="join-name" class="input" type="text" placeholder="Wie heißt du?" maxlength="20" required />
+          </div>
+          <label class="checkbox-row">
+            <input id="join-non-alcoholic" type="checkbox" />
+            <span>
+              <strong>Alkoholfrei</strong>
+              <small>Zeigt ein kleines Icon im Profil &amp; schützt bei Karten-Effekten</small>
+            </span>
+          </label>
+          <button type="submit" class="btn btn-primary btn-block mt-1">Turnier beitreten</button>
+        </form>
+
+        <!-- Raum erstellen -->
+        <form id="form-create" class="stack mt-3 hidden" autocomplete="off">
+          <div class="field">
+            <label for="create-code">Raum-Code (zufällig empfohlen)</label>
+            <div class="input-with-btn">
+              <input id="create-code" class="input input-code" type="text" placeholder="PG-7K4M9" maxlength="16" autocapitalize="characters" spellcheck="false" required />
+              <button type="button" id="btn-gen-code" class="btn btn-secondary btn-sm" title="Zufälligen Code erzeugen">Neu</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="create-name">Dein Name (Host)</label>
+            <input id="create-name" class="input" type="text" placeholder="Dein Spielername" maxlength="20" required />
+          </div>
+          <div class="field">
+            <label for="create-pin">4-stellige Admin-PIN</label>
+            <input id="create-pin" class="input input-code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="••••" required />
+            <small class="field-hint">Bleibt auf diesem Gerät gespeichert — nur für Notfall-Übernahme auf anderen Handys.</small>
+          </div>
+          <label class="checkbox-row">
+            <input id="create-non-alcoholic" type="checkbox" />
+            <span>
+              <strong>Alkoholfrei</strong>
+              <small>Identische Par-Werte &amp; Regeln</small>
+            </span>
+          </label>
+          <button type="submit" class="btn btn-gold btn-block mt-1">Raum erstellen &amp; starten</button>
+        </form>
+
+        <!-- Host-Übernahme -->
+        <form id="form-host-pin" class="stack mt-3 hidden" autocomplete="off">
+          <div class="field">
+            <label for="host-code">Raum-Code</label>
+            <input id="host-code" class="input input-code" type="text" placeholder="PG-7K4M9" maxlength="16" autocapitalize="characters" spellcheck="false" required />
+          </div>
+          <div class="field">
+            <label for="host-pin">Admin-PIN (4-stellig)</label>
+            <input id="host-pin" class="input input-code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="••••" required />
+          </div>
+          <button type="submit" class="btn btn-primary btn-block mt-1">Host-Rechte auf dieses Gerät laden</button>
+        </form>
+
+        <p id="auth-error" class="form-error hidden" role="alert"></p>
+      </div>
+
+      <p class="ios-note">
+        <strong>Tipp fürs Handy:</strong> Nicht im Privat-/Inkognito-Tab öffnen, sonst geht der Auto-Login verloren. Am besten über <em>„Zum Home-Bildschirm“</em> speichern.
+      </p>
+    </div>
+  </main>
+
+  <!-- =========================
+       HAUPT-APP SCREEN
+  ========================== -->
+  <div id="app-screen" class="app-screen hidden">
+    <header class="app-header">
+      <div class="header-left">
+        <span class="header-brand">Pub Golf</span>
+        <button type="button" id="btn-room-info" class="chip chip-room" title="Raum-Code &amp; Backup-Link">
+          <span class="sync-dot" id="sync-dot"></span>
+          <span id="header-room-code">------</span>
+        </button>
+      </div>
+      <div class="header-right">
+        <button type="button" id="btn-drink-info" class="icon-btn" title="Getränke-Punktetabelle" aria-label="Getränke-Punktetabelle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 16v-4" />
+            <path d="M12 8h.01" />
+          </svg>
+        </button>
+        <button type="button" id="btn-petz" class="btn-petz" aria-label="Petzen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+            <line x1="12" y1="9" x2="12" y2="13" />
+            <line x1="12" y1="17" x2="12.01" y2="17" />
+          </svg>
+          <span>Petzen</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Banner für aktiven Admin Spieler-Switch -->
+    <div id="host-switch-banner" class="host-switch-banner hidden">
+      <span id="host-switch-label">Host-Switch aktiv</span>
+      <button type="button" id="btn-exit-switch" class="btn btn-sm btn-secondary">Zurück zu mir</button>
+    </div>
+
+    <!-- Aktive Tab-Inhalte -->
+    <main class="app-main">
+      <section id="view-route" class="tab-view active" data-tab="route" aria-label="Route &amp; Karte"></section>
+      <section id="view-scorecard" class="tab-view" data-tab="scorecard" aria-label="Scorecard &amp; Rangliste"></section>
+      <section id="view-cards" class="tab-view" data-tab="cards" aria-label="Karten &amp; Lexikon"></section>
+      <section id="view-rules" class="tab-view" data-tab="rules" aria-label="Regeln, Live-Feed &amp; Admin"></section>
+    </main>
+
+    <!-- Bottom-Navigation (4 Tabs) -->
+    <nav class="bottom-nav" aria-label="Hauptnavigation">
+      <button type="button" class="nav-item active" data-nav="route">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 21V4" />
+          <path d="M5 5l11 4-11 4" />
+          <circle cx="17.5" cy="18.5" r="2" />
+        </svg>
+        <span>Route</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="scorecard">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 3h18v18H3z" rx="2" />
+          <path d="M3 9h18" />
+          <path d="M9 21V9" />
+        </svg>
+        <span>Scorecard</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="cards">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="4" y="5" width="12" height="16" rx="2" />
+          <path d="M8 5V3a1 1 0 0 1 1-1h10a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2h-3" />
+        </svg>
+        <span>Karten</span>
+        <span id="nav-card-badge" class="nav-dot hidden"></span>
+      </button>
+      <button type="button" class="nav-item" data-nav="rules">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 6h16" />
+          <path d="M4 12h16" />
+          <path d="M4 18h10" />
+        </svg>
+        <span>Regeln</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal / Bottom-Sheet Container -->
+  <div id="modal-root" class="modal-root hidden" aria-hidden="true"></div>
+
+  <!-- Firebase Config (lokal) & App-Einstieg -->
+  <script src="./config.js"></script>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

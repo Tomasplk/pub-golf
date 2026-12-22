@@ -1,0 +1,12 @@
+{
+  "name": "Pub Golf Turnier",
+  "short_name": "Pub Golf",
+  "description": "Live-Multiplayer Pub-Golf-App mit Scorecard, Karte, Zusatzregeln, Karten und Glücksrad.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0b110f",
+  "theme_color": "#0f241c",
+  "lang": "de"
+}
