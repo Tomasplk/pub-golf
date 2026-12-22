@@ -43,7 +43,7 @@ import {
   countPlayerRuleViolationsAtHole,
   computeStandings,
   computePlayerScoreBreakdown
-} from "./data.js?v=20261222e";
+} from "./data.js?v=20261222i";
 
 import {
   renderStepBar,
@@ -60,6 +60,7 @@ import {
   hasAttemptedAutoLocate,
   markAutoLocateAttempted,
   resetLeafletSession,
+  getLeafletSessionGeneration,
   pickNextFifoRule,
   canAddManualFifoRule,
   pickRandomTabuWords,
@@ -70,10 +71,11 @@ import {
   WHEEL_SPIN_DURATION_MS,
   WHEEL_HOLD_MS,
   confirmAction,
+  closeConfirmOverlay,
   openPlayerPickerModal,
   openReportViolationModal,
   openFixedPenaltyModal
-} from "./features.js?v=20261222e";
+} from "./features.js?v=20261222i";
 
 /* =========================================================
    LOCAL STORAGE KEYS
@@ -88,6 +90,14 @@ const LS_PENDING_REJOIN = "pg_pending_rejoin_v1";
 let liveFeedFilter = "game";
 let rejoinWatchUnsub = null;
 let ephemeralDeviceToken = null;
+let pendingRejoinStorageAvailable = true;
+let processingRejoinApproval = null;
+let activePendingRejoin = null;
+let rejoinPendingActive = false;
+const checkInFeedKeys = new Set();
+let offlineBannerTimer = null;
+let hasSeenConnectedState = false;
+let mapSearchComposing = false;
 
 /* =========================================================
    APP STATE
@@ -95,9 +105,12 @@ let ephemeralDeviceToken = null;
 let fb = null;
 let roomUnsub = null;
 let connectedUnsub = null;
+let serverTimeUnsub = null;
 let wheelFinalizeTimer = null;
+let wheelFinalizeErrorSpinId = null;
 let activeSpinTimerId = null;
 let activeSpinRafId = null;
+let clapperResetTimer = null;
 
 const state = {
   roomCode: null,
@@ -109,12 +122,15 @@ const state = {
   rejoinCandidates: [],
   selectedRejoinPid: null,
   rejoinCodeChecked: null,
+  backupLinkSession: false,
   room: null,
   tab: "route",
   mapMode: "course", // "course" | "street"
   pinMode: null,     // null | { mode: "new" } | { mode: "move", holeId }
   online: null,
+  serverTimeOffset: 0,
   expandedHoleId: null,
+  collapsedHoleIds: new Set(),
   isLocatingMap: false,
   mapSearchQuery: "",
   mapSearchResults: [],
@@ -126,8 +142,6 @@ const state = {
   lastSeenCaseId: null,
   lastSeenSpinId: null,
   renderedCourtKey: null,
-  activeSpinAnimId: null,
-  wheelRotationDeg: 0,
   showAllFifoPool: false,
   showAllCourtHistory: false
 };
@@ -178,16 +192,26 @@ function getDeviceToken() {
   return ephemeralDeviceToken;
 }
 
+function generateBackupToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 function savePendingRejoin(payload) {
   try {
     if (payload) localStorage.setItem(LS_PENDING_REJOIN, JSON.stringify(payload));
     else localStorage.removeItem(LS_PENDING_REJOIN);
-  } catch {}
+    pendingRejoinStorageAvailable = true;
+  } catch {
+    pendingRejoinStorageAvailable = false;
+  }
 }
 
 function loadPendingRejoin() {
   try {
     const raw = localStorage.getItem(LS_PENDING_REJOIN);
+    pendingRejoinStorageAvailable = true;
     if (!raw) return null;
     const pending = JSON.parse(raw);
     return pending &&
@@ -197,6 +221,7 @@ function loadPendingRejoin() {
       ? pending
       : null;
   } catch {
+    pendingRejoinStorageAvailable = false;
     return null;
   }
 }
@@ -206,20 +231,30 @@ function stopRejoinWatcher() {
     rejoinWatchUnsub();
     rejoinWatchUnsub = null;
   }
+  activePendingRejoin = null;
+  rejoinPendingActive = false;
 }
 
 function getHostRooms() {
   return readJson(LS_HOST_ROOMS, {});
 }
 
-function markRoomAsHost(roomCode, hostPlayerId) {
+function markRoomAsHost(roomCode, hostPlayerId, createdAt) {
   const map = getHostRooms();
-  map[roomCode] = { hostPlayerId, savedAt: Date.now() };
+  map[roomCode] = { hostPlayerId, createdAt };
   writeJson(LS_HOST_ROOMS, map);
 }
 
-function isLocalHostFor(roomCode) {
-  return Boolean(getHostRooms()[roomCode]);
+function isLocalHostFor(roomCode, playerId, meta) {
+  const saved = getHostRooms()[roomCode];
+  return Boolean(
+    saved &&
+    playerId &&
+    meta &&
+    playerId === meta.hostPlayerId &&
+    saved.hostPlayerId === meta.hostPlayerId &&
+    (!saved.createdAt || Number(saved.createdAt) === Number(meta.createdAt))
+  );
 }
 
 function effectivePlayerId() {
@@ -313,6 +348,33 @@ function showToast(msg, kind = "") {
   setTimeout(() => el.remove(), 2900);
 }
 
+async function runSafeAction(btn, fn, fallbackMsg = "Änderung konnte nicht gespeichert werden.") {
+  if (btn?.dataset.safeActionPending === "true") return false;
+  if (btn) {
+    btn.dataset.safeActionPending = "true";
+    btn.disabled = true;
+  }
+
+  const timeoutId = setTimeout(() => {
+    showToast("Wird gesendet, sobald Netz da ist");
+  }, 8000);
+
+  try {
+    const result = await fn();
+    return result !== false;
+  } catch (error) {
+    console.error(fallbackMsg, error);
+    showToast(error?.message || fallbackMsg, "error");
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+    if (btn) {
+      delete btn.dataset.safeActionPending;
+      btn.disabled = false;
+    }
+  }
+}
+
 function showBanner(title, text, danger = false) {
   const root = $("#banner-root");
   if (!root) return;
@@ -400,10 +462,19 @@ async function initFirebase() {
   };
 
   if (connectedUnsub) connectedUnsub();
+  if (serverTimeUnsub) serverTimeUnsub();
   connectedUnsub = fb.onValue(fb.ref(db, ".info/connected"), (snap) => {
     state.online = Boolean(snap.val());
     updateSyncDot();
+    updateOfflineBanner();
   });
+  serverTimeUnsub = fb.onValue(fb.ref(db, ".info/serverTimeOffset"), (snap) => {
+    state.serverTimeOffset = Number(snap.val()) || 0;
+  });
+}
+
+function serverNow() {
+  return Date.now() + (Number(state.serverTimeOffset) || 0);
 }
 
 function updateSyncDot() {
@@ -412,6 +483,38 @@ function updateSyncDot() {
   dot.classList.remove("online", "offline");
   if (state.online === true) dot.classList.add("online");
   else if (state.online === false) dot.classList.add("offline");
+}
+
+function updateOfflineBanner() {
+  const banner = $("#offline-banner");
+  if (!banner) return;
+  if (state.online === true) {
+    if (offlineBannerTimer) {
+      clearTimeout(offlineBannerTimer);
+      offlineBannerTimer = null;
+    }
+    hasSeenConnectedState = true;
+    banner.classList.add("hidden");
+    updateMiniFeedStickyOffset();
+    return;
+  }
+  if (offlineBannerTimer) return;
+  const delay = hasSeenConnectedState ? 1600 : 1800;
+  offlineBannerTimer = setTimeout(() => {
+    offlineBannerTimer = null;
+    if (state.online === false) {
+      banner.classList.remove("hidden");
+      updateMiniFeedStickyOffset();
+    }
+  }, delay);
+}
+
+function updateMiniFeedStickyOffset() {
+  const banner = $("#offline-banner");
+  const miniFeed = $("#view-route .mini-feed-card");
+  if (!miniFeed) return;
+  const bannerHeight = banner && !banner.classList.contains("hidden") ? banner.offsetHeight : 0;
+  miniFeed.style.top = `calc(var(--header-height) + env(safe-area-inset-top) + ${bannerHeight}px + 8px)`;
 }
 
 function roomRef(subPath = "") {
@@ -424,15 +527,16 @@ async function addFeed(type, text, explicitByHost = false, meta = {}) {
   const byHost = explicitByHost || isSwitched();
   let finalText = text;
   if (byHost && isSwitched() && !text.startsWith("Host hat für")) {
-    const pName = getEffectivePlayer()?.name || "Spieler";
-    finalText = `Host hat für ${pName} gehandelt: ${text}`;
+    const hostName = state.room?.players?.[state.playerId]?.name || "Host";
+    const actingName = getEffectivePlayer()?.name || "Spieler";
+    finalText = `${hostName} hat für ${actingName} gehandelt: ${text}`;
   }
   await fb.push(roomRef("liveFeed"), {
     ts: Date.now(),
     type,
     text: finalText,
     byHost: Boolean(byHost),
-    playerId: meta.playerId ?? effectivePlayerId() ?? null
+    playerId: meta.playerId ?? state.playerId ?? null
   });
 }
 
@@ -449,16 +553,32 @@ function syncHostStatus({ announce = true } = {}) {
       state.renderedCourtKey = null;
     }
 
+    if (!nextIsHost) {
+      state.pinMode = null;
+      state.actingPlayerId = null;
+      closeModal();
+    }
+
     if (announce && state.roomCode) {
       if (nextIsHost) {
         showToast("Du hast jetzt Admin-Rechte 👑", "success");
       } else {
-        state.pinMode = null;
-        state.actingPlayerId = null;
         showToast("Deine Admin-Rechte wurden entzogen.");
       }
     }
   }
+}
+
+function canManagePlayerStatus(targetPid) {
+  const target = state.room?.players?.[targetPid];
+  if (!target || targetPid === state.room?.meta?.hostPlayerId) return false;
+  return state.isPinHost || !target.isAdmin;
+}
+
+function canRemovePlayer(targetPid) {
+  return canManagePlayerStatus(targetPid) &&
+    targetPid !== state.playerId &&
+    targetPid !== state.actingPlayerId;
 }
 
 async function setPlayerAdmin(targetPid, grant) {
@@ -481,6 +601,12 @@ async function setPlayerAdmin(targetPid, grant) {
     danger: !grant
   });
   if (!ok) return;
+  if (!state.isPinHost) {
+    showToast("Nur der Haupt-Host (PIN) darf Admin-Rechte vergeben.", "error");
+    return;
+  }
+  const latestTarget = state.room?.players?.[targetPid];
+  if (!latestTarget || latestTarget.removed) return;
 
   await fb.update(roomRef(`players/${targetPid}`), { isAdmin: Boolean(grant) });
   await addFeed(
@@ -505,20 +631,40 @@ function subscribeRoom(roomCode) {
     roomUnsub();
     roomUnsub = null;
   }
+  resetLeafletSession();
   state.roomCode = roomCode;
+  state.room = null;
+  state.isLocatingMap = false;
   state.initialSnapshotDone = false;
   state.lastEvaluatedSeen = new Set();
   state.lastSeenCaseId = null;
   state.lastSeenSpinId = null;
   state.renderedCourtKey = null;
+  state.collapsedHoleIds.clear();
+  checkInFeedKeys.clear();
+
+  let resolveInitialSnapshot;
+  let rejectInitialSnapshot;
+  let initialSnapshotSettled = false;
+  const firstSnapshot = new Promise((resolve, reject) => {
+    resolveInitialSnapshot = resolve;
+    rejectInitialSnapshot = reject;
+  });
+  const failInitialSnapshot = (error) => {
+    if (initialSnapshotSettled) return;
+    initialSnapshotSettled = true;
+    rejectInitialSnapshot(error);
+  };
 
   roomUnsub = fb.onValue(
     fb.ref(fb.db, `rooms/${roomCode}`),
     (snap) => {
       const data = snap.val();
       if (!data || !data.meta) {
+        const error = new Error("Raum nicht gefunden oder gelöscht.");
         showToast("Raum nicht gefunden oder gelöscht.", "error");
         logoutLocal();
+        failInitialSnapshot(error);
         return;
       }
 
@@ -560,31 +706,51 @@ function subscribeRoom(roomCode) {
         if (!activeCase) {
           state.lastSeenCaseId = null;
           state.lastSeenSpinId = null;
-          state.activeSpinAnimId = null;
         }
       }
 
       const hadRoom = Boolean(state.room);
       state.room = data;
+      state.isPinHost = !state.backupLinkSession && isLocalHostFor(roomCode, state.playerId, data.meta);
       const realPlayer = state.playerId ? state.room?.players?.[state.playerId] : null;
+      if (realPlayer?.removed && !state.isPinHost) {
+        state.actingPlayerId = null;
+        const error = new Error("Dein Spielerprofil wurde vom Host entfernt.");
+        logoutLocal();
+        showToast("Dein Spielerprofil wurde vom Host entfernt.", "error");
+        failInitialSnapshot(error);
+        return;
+      }
       if (
         !state.isPinHost &&
         realPlayer?.activeDeviceToken &&
         realPlayer.activeDeviceToken !== getDeviceToken()
       ) {
+        const error = new Error("Du wurdest auf einem anderen Gerät angemeldet.");
         logoutLocal();
         showToast("Du wurdest auf einem anderen Gerät angemeldet.");
+        failInitialSnapshot(error);
         return;
+      }
+      if (realPlayer && !realPlayer.backupToken) {
+        fb.runTransaction(fb.ref(fb.db, `rooms/${roomCode}/players/${state.playerId}/backupToken`), (token) => {
+          if (token) return;
+          return generateBackupToken();
+        }).catch((error) => {
+          console.error("Backup-Token für bestehendes Spielerprofil konnte nicht erzeugt werden:", error);
+          showToast("Backup-Link konnte nicht vorbereitet werden.", "error");
+        });
       }
       syncHostStatus({ announce: hadRoom });
 
       if (!state.playerId || !data.players?.[state.playerId]) {
         if (state.isHost && data.meta.hostPlayerId && data.players?.[data.meta.hostPlayerId]) {
           state.playerId = data.meta.hostPlayerId;
-          saveSession(roomCode, state.playerId);
         } else {
+          const error = new Error("Dein Spielerprofil wurde nicht gefunden.");
           showToast("Dein Spielerprofil wurde nicht gefunden.", "error");
           logoutLocal();
+          failInitialSnapshot(error);
           return;
         }
       }
@@ -593,11 +759,19 @@ function subscribeRoom(roomCode) {
         state.actingPlayerId = null;
       }
 
-      if (!state.expandedHoleId || !data.holes?.[state.expandedHoleId]) {
+      if (state.expandedHoleId && !data.holes?.[state.expandedHoleId]) {
+        state.expandedHoleId = null;
+      }
+      if (!state.expandedHoleId && state.collapsedHoleIds.size === 0) {
         const nextOpen = holes.find((h) => !h.evaluated) || holes[0];
         state.expandedHoleId = nextOpen ? nextOpen.id : null;
       }
 
+      if (!initialSnapshotSettled) {
+        saveSession(roomCode, state.playerId);
+        initialSnapshotSettled = true;
+        resolveInitialSnapshot(true);
+      }
       showAppScreen();
       renderAll();
       syncCourtOverlay();
@@ -605,8 +779,26 @@ function subscribeRoom(roomCode) {
     (err) => {
       console.error("Firebase Listener Fehler:", err);
       showToast("Verbindungsfehler zur Datenbank.", "error");
+      if (!state.room) {
+        if (roomUnsub) {
+          roomUnsub();
+          roomUnsub = null;
+        }
+        resetLeafletSession();
+        clearSession();
+        state.roomCode = null;
+        state.playerId = null;
+        state.actingPlayerId = null;
+        state.isPinHost = false;
+        state.backupLinkSession = false;
+        state.isHost = false;
+        state.expandedHoleId = null;
+        showAuthScreen();
+      }
+      failInitialSnapshot(err);
     }
   );
+  return firstSnapshot;
 }
 
 function showAuthScreen() {
@@ -620,6 +812,7 @@ function showAppScreen() {
 }
 
 function logoutLocal() {
+  closeConfirmOverlay(false);
   stopRejoinWatcher();
   resetLeafletSession();
   if (roomUnsub) {
@@ -640,9 +833,12 @@ function logoutLocal() {
   state.playerId = null;
   state.actingPlayerId = null;
   state.isPinHost = false;
+  state.backupLinkSession = false;
   state.isHost = false;
   state.room = null;
   state.expandedHoleId = null;
+  state.collapsedHoleIds.clear();
+  checkInFeedKeys.clear();
   state.pinMode = null;
   state.isLocatingMap = false;
   state.mapSearchQuery = "";
@@ -673,6 +869,22 @@ function setAuthError(msg = "") {
   }
 }
 
+async function clearPendingRejoinForManualEntry() {
+  const pending = loadPendingRejoin() || activePendingRejoin;
+  stopRejoinWatcher();
+  if (pending?.code && pending.reqId) {
+    try {
+      await fb.set(fb.ref(fb.db, `rooms/${pending.code}/rejoinRequests/${pending.reqId}`), null);
+    } catch (error) {
+      watchPendingRejoin(pending);
+      throw error;
+    }
+  }
+  savePendingRejoin(null);
+  $("#rejoin-waiting-panel")?.classList.add("hidden");
+  renderRejoinJoinUI();
+}
+
 async function handleCreateRoom(e) {
   e.preventDefault();
   setAuthError("");
@@ -691,10 +903,12 @@ async function handleCreateRoom(e) {
       return setAuthError(`Der Raum-Code „${roomCode}“ existiert bereits. Nutze „Neu“.`);
     }
 
+    await clearPendingRejoinForManualEntry();
     const hostPlayerId = generateId("p");
+    const createdAt = Date.now();
     const initialRoom = {
       meta: {
-        createdAt: Date.now(),
+        createdAt,
         status: "setup",
         routeLocked: false,
         currentHoleId: null,
@@ -703,7 +917,11 @@ async function handleCreateRoom(e) {
       },
       settings: { ...DEFAULT_SETTINGS },
       players: {
-        [hostPlayerId]: createPlayerRecord(name, isNonAlcoholic)
+        [hostPlayerId]: {
+          ...createPlayerRecord(name, isNonAlcoholic),
+          activeDeviceToken: getDeviceToken(),
+          backupToken: generateBackupToken()
+        }
       },
       holes: {},
       fifo: { active: [] },
@@ -719,18 +937,19 @@ async function handleCreateRoom(e) {
     };
 
     await fb.set(fb.ref(fb.db, `rooms/${roomCode}`), initialRoom);
-    saveSession(roomCode, hostPlayerId);
-    markRoomAsHost(roomCode, hostPlayerId);
+    markRoomAsHost(roomCode, hostPlayerId, createdAt);
     state.playerId = hostPlayerId;
     state.actingPlayerId = null;
     state.isPinHost = true;
+    state.backupLinkSession = false;
     syncHostStatus({ announce: false });
-    subscribeRoom(roomCode);
+    await subscribeRoom(roomCode);
     triggerFeedback("green");
     showToast(`Raum ${roomCode} erstellt`, "success");
   } catch (err) {
     console.error(err);
     setAuthError("Raum konnte nicht erstellt werden. Prüfe Internet & Firebase-Regeln.");
+    throw err;
   }
 }
 
@@ -758,10 +977,12 @@ async function handleJoinRoom(e) {
       return setAuthError(`Der Name „${name}“ ist im Raum schon vergeben.`);
     }
 
+    await clearPendingRejoinForManualEntry();
     const playerId = generateId("p");
     await fb.set(fb.ref(fb.db, `rooms/${roomCode}/players/${playerId}`), {
       ...createPlayerRecord(name, isNonAlcoholic),
-      activeDeviceToken: getDeviceToken()
+      activeDeviceToken: getDeviceToken(),
+      backupToken: generateBackupToken()
     });
     await fb.push(fb.ref(fb.db, `rooms/${roomCode}/liveFeed`), {
       ts: Date.now(),
@@ -770,17 +991,18 @@ async function handleJoinRoom(e) {
       byHost: false
     });
 
-    saveSession(roomCode, playerId);
     state.playerId = playerId;
     state.actingPlayerId = null;
-    state.isPinHost = isLocalHostFor(roomCode);
+    state.isPinHost = false;
+    state.backupLinkSession = false;
     syncHostStatus({ announce: false });
-    subscribeRoom(roomCode);
+    await subscribeRoom(roomCode);
     triggerFeedback("green");
     showToast("Erfolgreich beigetreten", "success");
   } catch (err) {
     console.error(err);
     setAuthError("Beitritt fehlgeschlagen. Prüfe Internet & Raum-Code.");
+    throw err;
   }
 }
 
@@ -800,18 +1022,21 @@ async function handleHostPinLogin(e) {
     if (String(meta.adminPin) !== pin) return setAuthError("Falsche Admin-PIN.");
 
     const hostId = meta.hostPlayerId;
-    markRoomAsHost(roomCode, hostId);
-    saveSession(roomCode, hostId);
+    const hostPlayerSnap = await fb.get(fb.ref(fb.db, `rooms/${roomCode}/players/${hostId}`));
+    if (!hostPlayerSnap.exists()) return setAuthError("Das Host-Spielerprofil wurde nicht gefunden.");
+    markRoomAsHost(roomCode, hostId, meta.createdAt);
     state.playerId = hostId;
     state.actingPlayerId = null;
     state.isPinHost = true;
+    state.backupLinkSession = false;
     syncHostStatus({ announce: false });
-    subscribeRoom(roomCode);
+    await subscribeRoom(roomCode);
     triggerFeedback("gold");
     showToast("Host-Rechte übernommen", "success");
   } catch (err) {
     console.error(err);
     setAuthError("Anmeldung fehlgeschlagen.");
+    throw err;
   }
 }
 
@@ -857,9 +1082,32 @@ async function loadRejoinCandidates(rawCode) {
   }
 }
 
+async function redirectBackupLinkToRejoin(roomCode, playerId) {
+  state.joinMode = "existing";
+  state.rejoinCandidates = [];
+  state.rejoinCodeChecked = null;
+  state.selectedRejoinPid = null;
+  $("#join-code").value = roomCode;
+  renderRejoinJoinUI();
+
+  const cleanUrl = new URL(window.location.href);
+  cleanUrl.searchParams.delete("player");
+  cleanUrl.searchParams.delete("token");
+  window.history.replaceState({}, "", `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
+
+  await loadRejoinCandidates(roomCode);
+  if (state.rejoinCandidates.some((player) => player.id === playerId)) {
+    state.selectedRejoinPid = playerId;
+  }
+  const noteInput = $("#rejoin-note");
+  if (noteInput) noteInput.value = "Backup-Link";
+  renderRejoinJoinUI();
+  showToast("Backup-Link ungültig oder ohne Token. Bitte Gerätewechsel für deinen Spieler anfragen.", "error");
+}
+
 function renderRejoinJoinUI() {
   const isExisting = state.joinMode === "existing";
-  const isWaiting = Boolean(loadPendingRejoin()?.reqId);
+  const isWaiting = Boolean(loadPendingRejoin()?.reqId || rejoinPendingActive);
   $$("[data-action='set-join-mode']").forEach((btn) => {
     const active = btn.dataset.mode === state.joinMode;
     btn.classList.toggle("is-active", active);
@@ -873,6 +1121,13 @@ function renderRejoinJoinUI() {
     control.disabled = isExisting;
   });
   $("#join-existing-panel")?.classList.toggle("hidden", !isExisting);
+  const storageHint = $("#rejoin-storage-hint");
+  if (storageHint) {
+    storageHint.textContent = pendingRejoinStorageAvailable
+      ? ""
+      : "Wartestatus kann auf diesem Gerät nicht dauerhaft gespeichert werden.";
+    storageHint.classList.toggle("hidden", pendingRejoinStorageAvailable || !isExisting);
+  }
 
   const listEl = $("#rejoin-player-list");
   if (listEl) {
@@ -885,7 +1140,7 @@ function renderRejoinJoinUI() {
         <button type="button"
                 class="rejoin-player-option ${state.selectedRejoinPid === player.id ? "is-selected" : ""}"
                 data-action="pick-rejoin-player"
-                data-player-id="${escapeHtml(player.id)}">
+                data-player-id="${escapeHtml(String(player.id))}">
           <span>
             <strong>${escapeHtml(player.name)}</strong>
             ${player.isAdmin ? `<span class="badge badge-gold">Admin</span>` : ""}
@@ -944,13 +1199,26 @@ async function submitRejoinRequest() {
 
 function watchPendingRejoin(pending) {
   stopRejoinWatcher();
+  processingRejoinApproval = null;
   if (!pending?.code || !pending?.reqId) return;
+  activePendingRejoin = pending;
+  rejoinPendingActive = true;
 
+  $("#join-code").value = pending.code;
   renderRejoinJoinUI();
   $("#join-existing-panel")?.classList.add("hidden");
   $("#rejoin-waiting-panel")?.classList.remove("hidden");
   const waitingText = $("#rejoin-waiting-text");
-  if (waitingText) waitingText.textContent = `Warte auf Admin-Freigabe für ${pending.targetName}…`;
+  if (waitingText) {
+    waitingText.textContent = `Warte auf Admin-Freigabe für ${pending.targetName}…`;
+  }
+  const waitingStorageHint = $("#rejoin-waiting-storage-hint");
+  if (waitingStorageHint) {
+    waitingStorageHint.textContent = pendingRejoinStorageAvailable
+      ? ""
+      : "Wartestatus wird auf diesem Gerät nicht dauerhaft gespeichert.";
+    waitingStorageHint.classList.toggle("hidden", pendingRejoinStorageAvailable);
+  }
 
   const reqRef = fb.ref(fb.db, `rooms/${pending.code}/rejoinRequests/${pending.reqId}`);
   rejoinWatchUnsub = fb.onValue(reqRef, async (snap) => {
@@ -989,21 +1257,19 @@ function watchPendingRejoin(pending) {
     }
 
     if (request.status === "approved") {
-      stopRejoinWatcher();
-      savePendingRejoin(null);
-      try {
-        await fb.set(reqRef, null);
-      } catch (error) {
-        console.error("Freigegebene Gerätewechsel-Anfrage konnte nicht entfernt werden:", error);
-        showToast("Freigegebene Anfrage konnte nicht aus dem Raum entfernt werden.", "error");
-      }
-      $("#rejoin-waiting-panel")?.classList.add("hidden");
+      if (processingRejoinApproval === pending.reqId) return;
+      processingRejoinApproval = pending.reqId;
       try {
         await completeRejoinSession(pending.code, request.targetPid);
+        stopRejoinWatcher();
+        savePendingRejoin(null);
+        await fb.set(reqRef, null);
+        $("#rejoin-waiting-panel")?.classList.add("hidden");
         showToast(`Wieder verbunden als ${request.targetName}!`, "success");
       } catch (error) {
         console.error("Spielerprofil konnte nach Freigabe nicht geöffnet werden:", error);
-        showToast("Freigabe erhalten, aber das Spielerprofil konnte nicht geöffnet werden.", "error");
+        processingRejoinApproval = null;
+        showToast("Freigabe erhalten, aber Abschluss oder Bereinigung ist fehlgeschlagen.", "error");
       }
     }
   }, (error) => {
@@ -1013,15 +1279,14 @@ function watchPendingRejoin(pending) {
 }
 
 async function completeRejoinSession(roomCode, playerId) {
-  stopRejoinWatcher();
   state.roomCode = roomCode;
   state.playerId = playerId;
   state.actingPlayerId = null;
   state.room = null;
-  state.isPinHost = isLocalHostFor(roomCode);
+  state.isPinHost = false;
+  state.backupLinkSession = false;
   syncHostStatus({ announce: false });
-  saveSession(roomCode, playerId);
-  subscribeRoom(roomCode);
+  await subscribeRoom(roomCode);
 }
 
 async function cancelPendingRejoin() {
@@ -1067,7 +1332,10 @@ function renderRejoinAdminBanner() {
   el.classList.remove("hidden");
   el.innerHTML = pendingRequests.map((request) => {
     const target = state.room?.players?.[request.targetPid];
-    const needsPinHost = Boolean(target?.isAdmin && !state.isPinHost);
+    const needsPinHost = Boolean(
+      (target?.isAdmin || request.targetPid === state.room?.meta?.hostPlayerId) &&
+      !state.isPinHost
+    );
     return `
       <div class="rejoin-banner-card">
         <div>
@@ -1076,8 +1344,8 @@ function renderRejoinAdminBanner() {
           ${needsPinHost ? `<div class="text-xs text-bad">Darf nur der Haupt-Host (PIN) freigeben.</div>` : ""}
         </div>
         <div class="row-wrap">
-          <button type="button" class="btn btn-primary btn-sm" data-action="rejoin-decide" data-req-id="${escapeHtml(request.reqId)}" data-approve="1" ${needsPinHost ? "disabled" : ""}>Annehmen</button>
-          <button type="button" class="btn btn-danger btn-sm" data-action="rejoin-decide" data-req-id="${escapeHtml(request.reqId)}" data-approve="0" ${needsPinHost ? "disabled" : ""}>Ablehnen</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="rejoin-decide" data-req-id="${escapeHtml(String(request.reqId))}" data-approve="1" ${needsPinHost ? "disabled" : ""}>Annehmen</button>
+          <button type="button" class="btn btn-danger btn-sm" data-action="rejoin-decide" data-req-id="${escapeHtml(String(request.reqId))}" data-approve="0" ${needsPinHost ? "disabled" : ""}>Ablehnen</button>
         </div>
       </div>
     `;
@@ -1091,28 +1359,26 @@ async function decideRejoinRequest(reqId, approve) {
 
   const target = state.room?.players?.[request.targetPid];
   if (!target || target.removed) {
+    if (!state.isHost) return false;
     await fb.set(roomRef(`rejoinRequests/${reqId}`), null);
     showToast("Spieler existiert nicht mehr oder wurde entfernt.", "error");
     return true;
   }
 
-  if (target.isAdmin && !state.isPinHost) {
-    showToast("Nur der Haupt-Host (PIN) darf einen Admin freigeben.", "error");
+  if ((target.isAdmin || request.targetPid === state.room?.meta?.hostPlayerId) && !state.isPinHost) {
+    showToast("Nur der Haupt-Host (PIN) darf diesen Gerätewechsel freigeben.", "error");
     return false;
   }
 
-  const approverName = getEffectivePlayer()?.name || "Host";
-  if (approve) {
-    await fb.update(roomRef(`players/${request.targetPid}`), {
-      activeDeviceToken: request.deviceToken
-    });
-  }
-
-  await fb.update(roomRef(`rejoinRequests/${reqId}`), {
-    status: approve ? "approved" : "rejected",
-    decidedAt: Date.now(),
-    decidedBy: approverName
-  });
+  const approverName = state.room?.players?.[state.playerId]?.name || "Host";
+  if (!state.isHost) return false;
+  const updates = {
+    [`rejoinRequests/${reqId}/status`]: approve ? "approved" : "rejected",
+    [`rejoinRequests/${reqId}/decidedAt`]: Date.now(),
+    [`rejoinRequests/${reqId}/decidedBy`]: approverName
+  };
+  if (approve) updates[`players/${request.targetPid}/activeDeviceToken`] = request.deviceToken;
+  await fb.update(roomRef(), updates);
 
   await addFeed(
     "admin",
@@ -1141,6 +1407,10 @@ async function addHole({
   lat = null,
   lng = null
 }) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Löcher anlegen.", "error");
+    return;
+  }
   const holes = getSortedHoles(state.room);
   const nextOrder = holes.length + 1;
   const meta = getDrinkMeta(drinkCategory);
@@ -1179,6 +1449,10 @@ async function addHole({
 }
 
 async function setHoleCoords(holeId, lat, lng) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Karten-Pins ändern.", "error");
+    return;
+  }
   const h = state.room?.holes?.[holeId];
   if (!h) return;
   await fb.update(roomRef(`holes/${holeId}`), { lat, lng });
@@ -1190,6 +1464,10 @@ async function setHoleCoords(holeId, lat, lng) {
 }
 
 async function addTestHoles() {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Test-Löcher anlegen.", "error");
+    return;
+  }
   const existing = getSortedHoles(state.room);
   const updates = {};
   TEST_HOLES.forEach((t, idx) => {
@@ -1220,6 +1498,10 @@ async function addTestHoles() {
 }
 
 async function deleteHole(holeId) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Löcher löschen.", "error");
+    return;
+  }
   const h = state.room?.holes?.[holeId];
   if (!h) return;
   if (h.evaluated || state.room?.meta?.routeLocked) {
@@ -1234,6 +1516,14 @@ async function deleteHole(holeId) {
     danger: true
   });
   if (!confirmed) return;
+  if (!state.isHost) {
+    showToast("Admin-Rechte fehlen.", "error");
+    return;
+  }
+  if (h.evaluated || state.room?.meta?.routeLocked) {
+    showToast("Ausgewertete oder gesperrte Löcher können nicht gelöscht werden.", "error");
+    return;
+  }
 
   await fb.remove(roomRef(`holes/${holeId}`));
   const remaining = getSortedHoles(state.room).filter((x) => x.id !== holeId);
@@ -1245,8 +1535,11 @@ async function deleteHole(holeId) {
     updates["meta/currentHoleId"] = remaining.find((item) => !item.evaluated)?.id || remaining[0]?.id || null;
   }
   if (Object.keys(updates).length) await fb.update(roomRef(), updates);
+  state.collapsedHoleIds.delete(holeId);
   if (state.expandedHoleId === holeId) {
-    state.expandedHoleId = remaining.find((item) => !item.evaluated)?.id || remaining[0]?.id || null;
+    state.expandedHoleId = remaining.find((item) => !item.evaluated && !state.collapsedHoleIds.has(item.id))?.id ||
+      remaining.find((item) => !state.collapsedHoleIds.has(item.id))?.id ||
+      null;
   }
   await addFeed("hole", `Loch „${h.name}“ wurde gelöscht.`, true);
   showToast("Loch entfernt", "success");
@@ -1256,7 +1549,11 @@ async function checkInHole(holeId) {
   const pid = effectivePlayerId();
   const h = state.room?.holes?.[holeId];
   const p = getEffectivePlayer();
-  if (!h || !p) return;
+  if (!h || !p) return false;
+  const alreadyCheckedIn = Boolean(h.checkIns?.[pid]);
+  const feedKey = `${state.roomCode}:${holeId}:${pid}`;
+  const shouldAddFeed = !alreadyCheckedIn && !checkInFeedKeys.has(feedKey);
+  if (shouldAddFeed) checkInFeedKeys.add(feedKey);
 
   const updates = {
     [`holes/${holeId}/checkIns/${pid}`]: { ts: Date.now() },
@@ -1266,8 +1563,17 @@ async function checkInHole(holeId) {
   if (state.room.meta.status === "setup") {
     updates["meta/status"] = "live";
   }
-  await fb.update(roomRef(), updates);
-  await addFeed("checkin", `${p.name} hat an Loch ${h.order} (${h.name}) eingecheckt.`);
+  try {
+    await fb.update(roomRef(), updates);
+    if (shouldAddFeed) {
+      await addFeed("checkin", `${p.name} hat an Loch ${h.order} (${h.name}) eingecheckt.`);
+    }
+  } catch (error) {
+    if (shouldAddFeed && !state.room?.holes?.[holeId]?.checkIns?.[pid]) {
+      checkInFeedKeys.delete(feedKey);
+    }
+    throw error;
+  }
   triggerFeedback("gold");
   showToast(`Eingecheckt: ${h.name}`, "success");
 }
@@ -1276,11 +1582,11 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
   const pid = effectivePlayerId();
   const h = state.room?.holes?.[holeId];
   const p = getEffectivePlayer();
-  if (!h || !p) return;
+  if (!h || !p) return false;
 
   if (h.scores?.[pid]?.locked) {
     showToast("Dieses Loch ist bereits gesperrt.", "error");
-    return;
+    return false;
   }
 
   const preload = getHolePreload(p);
@@ -1299,7 +1605,8 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
 
   await fb.set(roomRef(`holes/${holeId}/scores/${pid}`), {
     actualSips: finalSips,
-    preloadApplied: preload,
+    preloadApplied: skipped ? 0 : preload,
+    originalPreload: preload,
     wheelHandicapHistoryIds: skipped ? [] : [...(p.activeThisHole?.wheelHandicapHistoryIds || [])],
     hasGegenwind,
     skipped: Boolean(skipped),
@@ -1321,10 +1628,15 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
   showToast(`Loch ${h.order} gespeichert`, "success");
 
   await evaluateHoleIfReady(holeId, false);
+  return true;
 }
 
 async function evaluateHoleIfReady(holeId, force = false) {
   if (force) {
+    if (!state.isHost) {
+      showToast("Nur ein Admin darf die Auswertung erzwingen.", "error");
+      return;
+    }
     const hole = state.room?.holes?.[holeId];
     if (!hole) return;
     const confirmed = await confirmAction({
@@ -1335,6 +1647,10 @@ async function evaluateHoleIfReady(holeId, force = false) {
       danger: true
     });
     if (!confirmed) return;
+    if (!state.isHost) {
+      showToast("Admin-Rechte fehlen.", "error");
+      return;
+    }
   }
 
   const latestSnap = await fb.get(roomRef());
@@ -1350,12 +1666,11 @@ async function evaluateHoleIfReady(holeId, force = false) {
   const allLocked = activePlayers.every((p) => h.scores?.[p.id]?.locked === true);
   if (!force && !allLocked) return;
 
-  let winnersResult = [];
-  let bossResult = null;
-
   const txRes = await fb.runTransaction(roomRef(`holes/${holeId}`), (curr) => {
-    if (!curr || curr.evaluated) return curr;
+    if (!curr) return curr;
+    if (curr.evaluated) return;
     curr.scores = curr.scores || {};
+    curr.participantIds = activePlayers.map((player) => player.id);
 
     const contenders = activePlayers
       .map((p) => ({ id: p.id, sc: curr.scores[p.id] }))
@@ -1365,26 +1680,27 @@ async function evaluateHoleIfReady(holeId, force = false) {
         effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
       }));
 
-    if (contenders.length > 0) {
-      const minSips = Math.min(...contenders.map((c) => c.effSips));
-      winnersResult = contenders.filter((c) => c.effSips === minSips).map((c) => c.id);
-      bossResult = cryptoPick(winnersResult);
-      winnersResult.forEach((wid) => {
-        if (curr.scores[wid]) curr.scores[wid].crown = true;
-      });
-    } else {
-      winnersResult = [];
-      bossResult = null;
-    }
+    const minSips = contenders.length > 0
+      ? Math.min(...contenders.map((c) => c.effSips))
+      : null;
+    const winners = minSips === null
+      ? []
+      : contenders.filter((c) => c.effSips === minSips).map((c) => c.id);
+    curr.bossId = winners.length > 0 ? cryptoPick(winners) : null;
+    Object.keys(curr.scores).forEach((pid) => {
+      if (curr.scores[pid]) curr.scores[pid].crown = winners.includes(pid);
+    });
 
     curr.evaluated = true;
     curr.evaluatedAt = Date.now();
-    curr.winnerIds = winnersResult;
-    curr.bossId = bossResult;
+    curr.winnerIds = winners;
     return curr;
   });
 
-  if (!txRes.committed) return;
+  if (txRes.committed !== true) return;
+  const evaluatedHole = txRes.snapshot.val();
+  const winnersResult = Array.isArray(evaluatedHole?.winnerIds) ? evaluatedHole.winnerIds : [];
+  const bossResult = evaluatedHole?.bossId || null;
 
   // 1) Kronen atomar vergeben
   if (winnersResult.length > 0) {
@@ -1399,7 +1715,7 @@ async function evaluateHoleIfReady(holeId, force = false) {
   await Promise.all(
     activePlayers.map((p) =>
       fb.runTransaction(roomRef(`players/${p.id}`), (currP) => {
-        if (!currP || currP.removed || currP.paused) return currP;
+        if (!currP || currP.removed || currP.paused) return;
         const shifted = computeShiftedBuckets(currP);
         return { ...currP, ...shifted };
       })
@@ -1417,30 +1733,57 @@ async function evaluateHoleIfReady(holeId, force = false) {
 }
 
 async function reconcileEvaluatedHole(holeId) {
-  const h = state.room?.holes?.[holeId];
+  const holeSnap = await fb.get(roomRef(`holes/${holeId}`));
+  const h = holeSnap.val();
   if (!h?.evaluated) return;
-
-  const playersSnap = await fb.get(roomRef("players"));
-  const latestPlayers = playersSnap.val() || {};
-  const activeIds = Object.entries(latestPlayers)
-    .filter(([, pl]) => pl && !pl.removed && !pl.paused)
+  const roomSnap = await fb.get(roomRef());
+  const activePlayerIds = Object.entries(roomSnap.val()?.players || {})
+    .filter(([, player]) => player && !player.removed && !player.paused)
     .map(([id]) => id);
+
   let oldWinnerIds = [];
-  let newWinnerIds = [];
 
   const txRes = await fb.runTransaction(roomRef(`holes/${holeId}`), (curr) => {
-    if (!curr || !curr.evaluated) return curr;
+    oldWinnerIds = [];
+    if (!curr) return curr;
+    if (!curr.evaluated) return;
     oldWinnerIds = Array.isArray(curr.winnerIds) ? [...curr.winnerIds] : [];
     curr.scores = curr.scores || {};
 
-    const contenders = activeIds
+    const participants = new Set(
+      Array.isArray(curr.participantIds)
+        ? curr.participantIds
+        : [...activePlayerIds, ...oldWinnerIds]
+    );
+    const hasValidScore = (score) =>
+      score?.locked === true &&
+      score.actualSips != null &&
+      Number.isFinite(Number(score.actualSips)) &&
+      score.effectiveScore != null &&
+      Number.isFinite(Number(score.effectiveScore));
+    for (const id of activePlayerIds) {
+      if (hasValidScore(curr.scores[id])) participants.add(id);
+    }
+    curr.participantIds = [...participants];
+
+    const contenders = [...participants]
       .map((id) => ({ id, sc: curr.scores[id] }))
-      .filter((x) => x.sc?.locked && !x.sc.skipped && !x.sc.kulanzSkip && !x.sc.fullSpill && !x.sc.deliberateSpill)
+      .filter((x) =>
+        x.sc?.locked &&
+        hasValidScore(x.sc) &&
+        !x.sc.skipped &&
+        !x.sc.kulanzSkip &&
+        !x.sc.fullSpill &&
+        !x.sc.deliberateSpill &&
+        Number.isFinite(Number(x.sc.actualSips)) &&
+        Number(x.sc.actualSips) > 0
+      )
       .map((x) => ({
         id: x.id,
         effSips: (Number(x.sc.actualSips) || 0) + (Number(x.sc.preloadApplied) || 0)
       }));
 
+    let newWinnerIds = [];
     if (contenders.length > 0) {
       const minSips = Math.min(...contenders.map((c) => c.effSips));
       newWinnerIds = contenders.filter((c) => c.effSips === minSips).map((c) => c.id);
@@ -1457,7 +1800,9 @@ async function reconcileEvaluatedHole(holeId) {
     return curr;
   });
 
-  if (txRes.committed) {
+  if (txRes.committed === true) {
+    const committedHole = txRes.snapshot.val();
+    const newWinnerIds = Array.isArray(committedHole?.winnerIds) ? committedHole.winnerIds : [];
     const removed = oldWinnerIds.filter((id) => !newWinnerIds.includes(id));
     const added = newWinnerIds.filter((id) => !oldWinnerIds.includes(id));
     await Promise.all([
@@ -1472,13 +1817,22 @@ async function reconcileEvaluatedHole(holeId) {
 }
 
 async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, kulanzSkip, fullSpill, deliberateSpill }) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Scores korrigieren.", "error");
+    return;
+  }
   const h = state.room?.holes?.[holeId];
   const target = state.room?.players?.[targetPid];
   if (!h || !target) return;
 
   const existingScore = h.scores?.[targetPid] || null;
+  const originalPreload = Number(
+    existingScore?.originalPreload ??
+    existingScore?.preloadApplied ??
+    getHolePreload(target)
+  ) || 0;
   const preload = existingScore?.locked
-    ? (Number(existingScore.preloadApplied) || 0)
+    ? originalPreload
     : getHolePreload(target);
   const hasGegenwind = Boolean(
     existingScore?.locked
@@ -1511,9 +1865,11 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
     });
   }
 
+  const now = Date.now();
   await fb.update(roomRef(`holes/${holeId}/scores/${targetPid}`), {
     actualSips: finalSips,
     preloadApplied: isSpecialOut ? 0 : preload,
+    originalPreload,
     wheelHandicapHistoryIds: isSpecialOut
       ? []
       : [...(existingScore?.wheelHandicapHistoryIds || target.activeThisHole?.wheelHandicapHistoryIds || [])],
@@ -1524,17 +1880,25 @@ async function adminUpdatePlayerScore(holeId, targetPid, { actualSips, skipped, 
     deliberateSpill: Boolean(deliberateSpill),
     locked: true,
     effectiveScore,
-    editedByAdminAt: Date.now()
+    crown: false,
+    ...(!existingScore?.locked ? { lockedAt: now } : {}),
+    editedByAdminAt: now
   });
 
   if (h.evaluated) await reconcileEvaluatedHole(holeId);
+  else await evaluateHoleIfReady(holeId, false);
 
   const suffix = label ? ` (${label})` : "";
   await addFeed("admin", `Host hat Score von ${target.name} an Loch ${h.order} auf ${formatScore(effectiveScore)}${suffix} korrigiert.`, true, { playerId: targetPid });
   showToast("Score aktualisiert", "success");
+  return true;
 }
 
 async function adminRemovePlayerScore(holeId, targetPid) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Scores löschen.", "error");
+    return;
+  }
   const h = state.room?.holes?.[holeId];
   const target = state.room?.players?.[targetPid];
   if (!h || !target) return;
@@ -1555,7 +1919,7 @@ function buildFifoRuleInstance(def, holeId = null) {
     ruleId: def.id,
     addedAt: Date.now(),
     holeId,
-    activatedBy: getEffectivePlayer()?.name || "Host"
+    activatedBy: state.room?.players?.[state.playerId]?.name || "Host"
   };
 
   if (def.special === "tabu") {
@@ -1569,6 +1933,10 @@ function buildFifoRuleInstance(def, holeId = null) {
 }
 
 async function activateFifoRule({ manualRuleId = null, holeId = null }) {
+  if (manualRuleId ? !state.isHost : (holeId ? !state.isHost && effectivePlayerId() !== getLatestRuleChooserId() : !state.isHost)) {
+    showToast("Du darfst diese FIFO-Regel nicht aktivieren.", "error");
+    return;
+  }
   const settings = getSettings();
   const maxSlots = Number(settings.fifoMaxRules) || 0;
   if (maxSlots <= 0) {
@@ -1598,6 +1966,7 @@ async function activateFifoRule({ manualRuleId = null, holeId = null }) {
   let evictedTitle = null;
 
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
+    evictedTitle = null;
     const list = Array.isArray(curr) ? [...curr.filter(Boolean)] : [];
     list.push(inst);
     while (list.length > maxSlots) {
@@ -1622,12 +1991,20 @@ async function activateFifoRule({ manualRuleId = null, holeId = null }) {
 }
 
 async function skipHoleRuleStep(holeId) {
+  if (!state.isHost && effectivePlayerId() !== getLatestRuleChooserId()) {
+    showToast("Nur Loch-Boss oder Host darf überspringen.", "error");
+    return;
+  }
   await fb.update(roomRef(`holes/${holeId}`), { ruleStepDone: true });
   await addFeed("rule", `Keine neue Zusatzregel für Loch ${state.room?.holes?.[holeId]?.order || "?"}.`);
   showToast("Regel-Schritt übersprungen");
 }
 
 async function removeFifoRule(uid) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf FIFO-Regeln entfernen.", "error");
+    return;
+  }
   const activeRule = getActiveFifoList().find((item) => item.uid === uid);
   if (!activeRule) return;
   const title = getFifoRule(activeRule.ruleId)?.title || "Zusatzregel";
@@ -1639,9 +2016,14 @@ async function removeFifoRule(uid) {
     danger: true
   });
   if (!confirmed) return;
+  if (!state.isHost) {
+    showToast("Admin-Rechte fehlen.", "error");
+    return;
+  }
 
   let removedTitle = "";
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
+    removedTitle = "";
     const list = Array.isArray(curr) ? curr.filter(Boolean) : [];
     const target = list.find((x) => x.uid === uid);
     if (target) removedTitle = getFifoRule(target.ruleId)?.title || "";
@@ -1652,10 +2034,18 @@ async function removeFifoRule(uid) {
 }
 
 async function rotateThumbMaster(uid) {
+  const currentRule = getActiveFifoList().find((item) => item.uid === uid);
+  const currentHolder = currentRule?.thumbMasterId ? state.room?.players?.[currentRule.thumbMasterId] : null;
+  if (!state.isHost && effectivePlayerId() !== currentRule?.thumbMasterId &&
+      currentHolder && !currentHolder.removed && !currentHolder.paused) {
+    showToast("Nur der aktuelle Daumen-Master oder Host darf weitergeben.", "error");
+    return;
+  }
   const activeIds = getActivePlayerEntries().map((p) => p.id);
   if (activeIds.length === 0) return;
   let newMasterName = "";
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
+    newMasterName = "";
     const list = Array.isArray(curr) ? curr.map((x) => ({ ...x })) : [];
     const item = list.find((x) => x.uid === uid);
     if (!item) return curr;
@@ -1672,6 +2062,10 @@ async function rotateThumbMaster(uid) {
 }
 
 async function rerollBuddyPairs(uid) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Trink-Buddies neu auslosen.", "error");
+    return;
+  }
   const activeIds = getActivePlayerEntries().map((p) => p.id);
   const newGroups = buildBuddyPairs(activeIds);
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
@@ -1686,6 +2080,10 @@ async function rerollBuddyPairs(uid) {
 }
 
 async function rerollTabuWords(uid, customWords = null) {
+  if (!state.isHost && effectivePlayerId() !== getLatestRuleChooserId()) {
+    showToast("Nur Loch-Boss oder Host darf Tabu-Wörter ändern.", "error");
+    return;
+  }
   const words = Array.isArray(customWords) && customWords.length > 0
     ? customWords.map((w) => w.trim()).filter(Boolean).slice(0, 4)
     : pickRandomTabuWords();
@@ -1705,39 +2103,46 @@ async function rerollTabuWords(uid, customWords = null) {
    🚨 PETZEN, SYNCHRONISIERTES GLÜCKSRAD & ADMIN-UNDO
 ========================================================= */
 async function createCourtCase({ accusedId, reason, ruleKey = null, holeId = null }) {
-  const accuserId = effectivePlayerId();
+  const accuserId = state.playerId;
   const accused = state.room?.players?.[accusedId];
   const accuser = state.room?.players?.[accuserId];
   if (!accused || !accuser) return false;
 
-  const existingSnap = await fb.get(roomRef("court/activeCase"));
-  const existing = existingSnap.val();
-  if (existing && ["pending", "spinning"].includes(existing.status)) {
-    showToast("Es läuft bereits ein offener Gerichts-Fall!", "error");
+  const targetHoleId = holeId || getCurrentRuleHoleId(state.room);
+  const caseId = generateId("case");
+  let failure = null;
+  const tx = await fb.runTransaction(roomRef(), (room) => {
+    failure = null;
+    if (!room) return;
+    const activeCase = room.court?.activeCase;
+    if (activeCase && ["pending", "spinning"].includes(activeCase.status)) {
+      failure = "active";
+      return;
+    }
+    if (ruleKey && countPlayerRuleViolationsAtHole(room, accusedId, ruleKey, targetHoleId) >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
+      failure = "limit";
+      return;
+    }
+    room.court = room.court || {};
+    room.court.activeCase = {
+      caseId,
+      status: "pending",
+      kind: "wheel",
+      accusedId,
+      accuserId,
+      reason: reason.trim() || "Regelverstoß",
+      ruleKey: ruleKey || null,
+      holeId: targetHoleId,
+      createdAt: Date.now()
+    };
+    return room;
+  });
+  if (!tx.committed) {
+    showToast(failure === "limit"
+      ? `Limit erreicht: Max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel & Loch.`
+      : "Es läuft bereits ein offener Gerichts-Fall!", "error");
     return false;
   }
-
-  const targetHoleId = holeId || getCurrentRuleHoleId(state.room);
-  if (ruleKey) {
-    const used = countPlayerRuleViolationsAtHole(state.room, accusedId, ruleKey, targetHoleId);
-    if (used >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
-      showToast(`Limit erreicht: Max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel & Loch.`, "error");
-      return false;
-    }
-  }
-
-  const caseId = generateId("case");
-  await fb.set(roomRef("court/activeCase"), {
-    caseId,
-    status: "pending",
-    kind: "wheel",
-    accusedId,
-    accuserId,
-    reason: reason.trim() || "Regelverstoß",
-    ruleKey: ruleKey || null,
-    holeId: targetHoleId,
-    createdAt: Date.now()
-  });
 
   state.courtOpenManual = true;
   state.dismissedCaseId = null;
@@ -1756,26 +2161,33 @@ async function bookCourtHistoryEntry({
   ruleKey = null,
   holeId = null
 }) {
-  const targetHoleId = holeId || getCurrentRuleHoleId(state.room);
-  if (kind !== "fixed" && ruleKey) {
-    const used = countPlayerRuleViolationsAtHole(state.room, playerId, ruleKey, targetHoleId);
-    if (used >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
-      showToast(`Limit erreicht: Max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel & Loch.`, "error");
-      return false;
-    }
+  if (kind !== "yellow_card_hit" && !state.isHost) {
+    showToast("Nur ein Admin darf Fix-Strafen buchen.", "error");
+    return false;
   }
-
+  const targetHoleId = holeId || getCurrentRuleHoleId(state.room);
   const pointsAdded = Math.max(0, Number(points) || 0);
   const handicapAdded = Math.max(0, Number(handicap) || 0);
   const historyId = generateId("ch");
   const timestamp = Date.now();
   const emoji = kind === "yellow_card_hit" ? "🟡" : "🧾";
   const label = kind === "yellow_card_hit" ? `+${pointsAdded} Punkte (Gelbe Karte)` : reason;
-  const resolvedBy = getEffectivePlayer()?.name || "Spieler";
-  let handicapTargetBucket = null;
-
-  const playerTx = await fb.runTransaction(roomRef(`players/${playerId}`), (player) => {
-    if (!player) return;
+  const resolvedBy = state.room?.players?.[state.playerId]?.name || "Spieler";
+  let failure = null;
+  const tx = await fb.runTransaction(roomRef(), (room) => {
+    failure = null;
+    let handicapTargetBucket = null;
+    if (!room?.players?.[playerId]) return;
+    if (kind === "yellow_card_hit" && room.players[playerId].yellowCard !== true) {
+      failure = "yellow-used";
+      return;
+    }
+    if (kind !== "fixed" && ruleKey &&
+        countPlayerRuleViolationsAtHole(room, playerId, ruleKey, targetHoleId) >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
+      failure = "limit";
+      return;
+    }
+    const player = { ...room.players[playerId] };
     player.penaltiesTotal = (Number(player.penaltiesTotal) || 0) + pointsAdded;
     player.courtCount = (Number(player.courtCount) || 0) + 1;
     if (clearsYellowCard) player.yellowCard = false;
@@ -1790,31 +2202,43 @@ async function bookCourtHistoryEntry({
         historyId
       ];
     }
-    return player;
+    room.players[playerId] = player;
+    room.court = room.court || {};
+    room.court.history = room.court.history || {};
+    room.court.history[historyId] = {
+      ts: timestamp,
+      accusedId: playerId,
+      playerName: playerName || player.name || "Spieler",
+      accuserId: state.playerId,
+      reason,
+      resolutionType: kind,
+      ruleKey: ruleKey || null,
+      holeId: targetHoleId,
+      label,
+      emoji,
+      appliedSummary: `+${pointsAdded} Strafpunkt${pointsAdded === 1 ? "" : "e"} gebucht.`,
+      yellowTriggered: false,
+      penaltyPointsAdded: pointsAdded,
+      wheelHandicapAdded: handicapAdded,
+      handicapTargetBucket,
+      yellowCardSet: false,
+      yellowCardCleared: Boolean(clearsYellowCard),
+      resolvedBy,
+      undone: false
+    };
+    return room;
   });
-  if (!playerTx.committed) throw new Error(`Gerichts-Eintrag für ${playerName} konnte nicht gebucht werden.`);
-
-  await fb.set(roomRef(`court/history/${historyId}`), {
-    ts: timestamp,
-    accusedId: playerId,
-    playerName: playerName || state.room?.players?.[playerId]?.name || "Spieler",
-    accuserId: effectivePlayerId(),
-    reason,
-    resolutionType: kind,
-    ruleKey: ruleKey || null,
-    holeId: targetHoleId,
-    label,
-    emoji,
-    appliedSummary: `+${pointsAdded} Strafpunkt${pointsAdded === 1 ? "" : "e"} gebucht.`,
-    yellowTriggered: false,
-    penaltyPointsAdded: pointsAdded,
-    wheelHandicapAdded: handicapAdded,
-    handicapTargetBucket,
-    yellowCardSet: false,
-    yellowCardCleared: Boolean(clearsYellowCard),
-    resolvedBy,
-    undone: false
-  });
+  if (!tx.committed) {
+    if (failure === "yellow-used") {
+      showToast("Die Gelbe Karte wurde bereits verbraucht.", "error");
+      return false;
+    }
+    if (failure === "limit") {
+      showToast(`Limit erreicht: Max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel & Loch.`, "error");
+      return false;
+    }
+    throw new Error(`Gerichts-Eintrag für ${playerName} konnte nicht gebucht werden.`);
+  }
 
   await addFeed("court", `${emoji} ${playerName}: ${reason} (+${pointsAdded} Punkt${pointsAdded === 1 ? "" : "e"}, kein Glücksrad).`);
   triggerFeedback(pointsAdded > 0 ? "danger" : "gold");
@@ -1823,59 +2247,84 @@ async function bookCourtHistoryEntry({
 }
 
 async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolutionType, outcome }) {
-  const caseSnap = await fb.get(roomRef("court/activeCase"));
-  const currCase = caseSnap.val();
-  if (!currCase || currCase.status !== expectedStatus) return false;
-  if (expectedSpinId && currCase.spinId !== expectedSpinId) return false;
-
-  const accusedSnap = await fb.get(roomRef(`players/${currCase.accusedId}`));
-  const accused = accusedSnap.val();
-  if (!accused) return false;
-
-  // Was passiert konkret mit den Punkten / Buckets / Gelber Karte?
+  if (resolutionType === "direct" && !state.isHost) {
+    showToast("Direkt-Strafen darf nur ein Admin vergeben.", "error");
+    return false;
+  }
   let penaltyPointsAdded = 0;
   let wheelHandicapAdded = 0;
   let handicapTargetBucket = null;
   let yellowCardSet = false;
-  let yellowCardCleared = false;
   let yellowTriggered = Boolean(outcome.yellowTriggered);
   let appliedSummary = "";
-
-  if (outcome.type === "points") {
-    penaltyPointsAdded = Number(outcome.value) || 0;
-    appliedSummary = yellowTriggered
-      ? `Gelbe Karte ausgelöst → direkt +${penaltyPointsAdded} Punkte!`
-      : `+${penaltyPointsAdded} Strafpunkt${penaltyPointsAdded === 1 ? "" : "e"} gebucht.`;
-  } else if (outcome.type === "stamperl") {
-    appliedSummary = accused.isNonAlcoholic
-      ? "0 direkte Punkte · Alkoholfreier Shot / Extra-Schluck trinken!"
-      : "0 direkte Punkte · 1 Stamperl sofort trinken!";
-  } else if (outcome.type === "free") {
-    appliedSummary = "0 Punkte · Freispruch! Schwein gehabt.";
-  } else if (outcome.type === "yellow") {
-    yellowCardSet = true;
-    appliedSummary = "0 direkte Punkte · Verwarnung! Nächster Rad-Dreh wird automatisch +2.";
-  } else if (outcome.type === "handicap") {
-    wheelHandicapAdded = 1;
-    const nextW = Number(accused.pendingNextHole?.wheelHandicap) || 0;
-    if (nextW < 1) {
-      handicapTargetBucket = "pendingNextHole";
-      appliedSummary = "⛳ Handicap +1 eingetragen (gilt ab dem nächsten Loch).";
-    } else {
-      handicapTargetBucket = "pendingAfterNext";
-      appliedSummary = "⛳ Nächstes Loch schon belegt — Handicap +1 auf übernächstes Loch verschoben!";
-    }
-  }
-
   const historyId = generateId("ch");
-  const resolvedByName = getEffectivePlayer()?.name || "Spieler";
+  const resolvedByName = state.room?.players?.[state.playerId]?.name || "Spieler";
+  let failure = null;
+  const timestamp = Date.now();
+  const tx = await fb.runTransaction(roomRef(), (room) => {
+    failure = null;
+    penaltyPointsAdded = 0;
+    wheelHandicapAdded = 0;
+    handicapTargetBucket = null;
+    yellowCardSet = false;
+    yellowTriggered = Boolean(outcome.yellowTriggered);
+    appliedSummary = "";
+    const currCase = room?.court?.activeCase;
+    if (resolutionType === "direct" && !state.isHost) {
+      failure = "permission";
+      return;
+    }
+    if (!currCase || currCase.status !== expectedStatus ||
+        (expectedSpinId && currCase.spinId !== expectedSpinId)) {
+      failure = "stale";
+      return;
+    }
+    const accused = room.players?.[currCase.accusedId];
+    if (!accused) {
+      failure = "player";
+      return;
+    }
 
-  // Atomare Sperre auf activeCase (verhindert Doppelbuchung bei parallelem Klick!)
-  const tx = await fb.runTransaction(roomRef("court/activeCase"), (c) => {
-    if (!c || c.status !== expectedStatus) return; // abort
-    if (expectedSpinId && c.spinId !== expectedSpinId) return;
-    return {
-      ...c,
+    if (outcome.type === "points") {
+      penaltyPointsAdded = Number(outcome.value) || 0;
+      appliedSummary = yellowTriggered
+        ? `Gelbe Karte ausgelöst → direkt +${penaltyPointsAdded} Punkte!`
+        : `+${penaltyPointsAdded} Strafpunkt${penaltyPointsAdded === 1 ? "" : "e"} gebucht.`;
+    } else if (outcome.type === "stamperl") {
+      appliedSummary = accused.isNonAlcoholic
+        ? "0 direkte Punkte · Alkoholfreier Shot / Extra-Schluck trinken!"
+        : "0 direkte Punkte · 1 Stamperl sofort trinken!";
+    } else if (outcome.type === "free") {
+      appliedSummary = "0 Punkte · Freispruch! Schwein gehabt.";
+    } else if (outcome.type === "yellow") {
+      yellowCardSet = true;
+      appliedSummary = "0 direkte Punkte · Verwarnung! Nächster Rad-Dreh wird automatisch +2.";
+    } else if (outcome.type === "handicap") {
+      wheelHandicapAdded = 1;
+      const nextW = Number(accused.pendingNextHole?.wheelHandicap) || 0;
+      handicapTargetBucket = nextW < 1 ? "pendingNextHole" : "pendingAfterNext";
+      appliedSummary = nextW < 1
+        ? "⛳ Handicap +1 eingetragen (gilt ab dem nächsten Loch)."
+        : "⛳ Nächstes Loch schon belegt — Handicap +1 auf übernächstes Loch verschoben!";
+    }
+
+    const player = { ...accused };
+    player.penaltiesTotal = (Number(player.penaltiesTotal) || 0) + penaltyPointsAdded;
+    player.courtCount = (Number(player.courtCount) || 0) + 1;
+    if (yellowCardSet) player.yellowCard = true;
+    if (outcome.yellowCardCleared) player.yellowCard = false;
+    if (wheelHandicapAdded > 0 && handicapTargetBucket) {
+      player[handicapTargetBucket] = { ...(player[handicapTargetBucket] || {}) };
+      player[handicapTargetBucket].wheelHandicap =
+        (Number(player[handicapTargetBucket].wheelHandicap) || 0) + wheelHandicapAdded;
+      player[handicapTargetBucket].wheelHandicapHistoryIds = [
+        ...(player[handicapTargetBucket].wheelHandicapHistoryIds || []),
+        historyId
+      ];
+    }
+
+    const resolvedCase = {
+      ...currCase,
       status: "resolved",
       resolutionType,
       sliceId: outcome.id || "",
@@ -1888,55 +2337,42 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, resolu
       handicapTargetBucket,
       yellowCardSet,
       yellowCardCleared: Boolean(outcome.yellowCardCleared),
-      ...(currCase.ruleKey ? { ruleKey: currCase.ruleKey } : {}),
-      ...(currCase.holeId ? { holeId: currCase.holeId } : {}),
       resolvedBy: resolvedByName,
-      resolvedAt: Date.now(),
+      resolvedAt: timestamp,
       historyId
     };
+    room.players[currCase.accusedId] = player;
+    room.court.activeCase = resolvedCase;
+    room.court.history = room.court.history || {};
+    room.court.history[historyId] = {
+      ts: timestamp,
+      accusedId: currCase.accusedId,
+      playerName: accused.name,
+      accuserId: currCase.accuserId,
+      reason: currCase.reason,
+      resolutionType,
+      label: outcome.label || "",
+      emoji: outcome.emoji || "⚖️",
+      appliedSummary,
+      yellowTriggered,
+      penaltyPointsAdded,
+      wheelHandicapAdded,
+      handicapTargetBucket,
+      yellowCardSet,
+      yellowCardCleared: Boolean(outcome.yellowCardCleared),
+      ruleKey: currCase.ruleKey || null,
+      holeId: currCase.holeId || getCurrentRuleHoleId(room),
+      resolvedBy: resolvedByName,
+      undone: false
+    };
+    return room;
   });
-
-  if (!tx.committed) return false;
-
-  // Spielerwerte atomar aktualisieren
-  await fb.runTransaction(roomRef(`players/${currCase.accusedId}`), (p) => {
-    if (!p) return p;
-    p.penaltiesTotal = (Number(p.penaltiesTotal) || 0) + penaltyPointsAdded;
-    p.courtCount = (Number(p.courtCount) || 0) + 1;
-    if (yellowCardSet) p.yellowCard = true;
-    if (outcome.yellowCardCleared) p.yellowCard = false;
-    if (wheelHandicapAdded > 0 && handicapTargetBucket) {
-      p[handicapTargetBucket] = p[handicapTargetBucket] || {};
-      p[handicapTargetBucket].wheelHandicap = (Number(p[handicapTargetBucket].wheelHandicap) || 0) + wheelHandicapAdded;
-      p[handicapTargetBucket].wheelHandicapHistoryIds = [
-        ...(p[handicapTargetBucket].wheelHandicapHistoryIds || []),
-        historyId
-      ];
-    }
-    return p;
-  });
-
-  await fb.set(roomRef(`court/history/${historyId}`), {
-    ts: Date.now(),
-    accusedId: currCase.accusedId,
-    playerName: accused.name,
-    accuserId: currCase.accuserId,
-    reason: currCase.reason,
-    resolutionType,
-    label: outcome.label || "",
-    emoji: outcome.emoji || "⚖️",
-    appliedSummary,
-    yellowTriggered,
-    penaltyPointsAdded,
-    wheelHandicapAdded,
-    handicapTargetBucket,
-    yellowCardSet,
-    yellowCardCleared: Boolean(outcome.yellowCardCleared),
-    ruleKey: currCase.ruleKey || null,
-    holeId: currCase.holeId || getCurrentRuleHoleId(state.room),
-    resolvedBy: resolvedByName,
-    undone: false
-  });
+  if (!tx.committed) {
+    if (failure === "permission") showToast("Admin-Rechte fehlen.", "error");
+    return false;
+  }
+  const resolvedCase = tx.snapshot.val()?.court?.activeCase;
+  const accused = tx.snapshot.val()?.players?.[resolvedCase?.accusedId];
 
   await addFeed("court", `${outcome.emoji || "⚖️"} Gericht (${accused.name}): ${outcome.label} — ${appliedSummary}`);
   triggerFeedback(penaltyPointsAdded > 0 ? "danger" : outcome.type === "free" ? "green" : "gold");
@@ -1971,7 +2407,6 @@ async function triggerCourtWheelSpin() {
         yellowCardCleared: true
       }
     });
-    return;
   }
 
   const spin = computeWheelSpinTarget();
@@ -1985,14 +2420,23 @@ async function triggerCourtWheelSpin() {
       spinId,
       targetSliceIdx: spin.targetSliceIdx,
       targetRotation: spin.targetRotation,
-      spinStartedAt: Date.now(),
-      spinnerId: effectivePlayerId()
+      spinStartedAt: serverNow(),
+      spinnerId: state.playerId
     };
   });
 
   if (!tx.committed) return false;
   await addFeed("court", `🎡 Das Glücksrad dreht sich für ${accused.name}…`);
   return true;
+}
+
+async function clearActiveCourtCase(caseId) {
+  if (!caseId) return false;
+  const tx = await fb.runTransaction(roomRef("court/activeCase"), (current) => {
+    if (!current || current.caseId !== caseId) return;
+    return null;
+  });
+  return tx.committed;
 }
 
 async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = false, silent = false } = {}) {
@@ -2016,89 +2460,139 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
     if (!confirmed) return false;
   }
 
-  const freshPlayerSnap = await fb.get(roomRef(`players/${targetPid}`));
-  const freshPlayer = freshPlayerSnap.val();
+  if (!state.isHost) {
+    showToast("Admin-Rechte fehlen.", "error");
+    return false;
+  }
   let entrySnapshot = null;
-  let updatedEntry = null;
-  const tx = await fb.runTransaction(roomRef(`court/history/${historyId}`), (current) => {
-    if (!current || Boolean(current.undone) === shouldUndo) return;
+  let affectedHoleIds = [];
+  let redirectedToPending = false;
+  const decidedBy = state.room?.players?.[state.playerId]?.name || "Host";
+  const timestamp = Date.now();
+  const tx = await fb.runTransaction(roomRef(), (room) => {
+    entrySnapshot = null;
+    affectedHoleIds = [];
+    redirectedToPending = false;
+    const history = room?.court?.history || {};
+    const current = history[historyId];
+    const player = room?.players?.[targetPid];
+    if (!current || !player || Boolean(current.undone) === shouldUndo) return;
+
     entrySnapshot = { ...current };
-    const undoBucket = ["activeThisHole", "pendingNextHole", "pendingAfterNext"]
-      .find((bucket) => freshPlayer?.[bucket]?.wheelHandicapHistoryIds?.includes(historyId));
-    updatedEntry = {
+    const scoreRefs = Object.entries(room.holes || {}).filter(([, hole]) =>
+      hole?.scores?.[targetPid]?.locked === true &&
+      hole.scores[targetPid].wheelHandicapHistoryIds?.includes(historyId)
+    );
+    const bucketNames = ["activeThisHole", "pendingNextHole", "pendingAfterNext"];
+    const foundBucket = bucketNames.find((bucket) =>
+      player[bucket]?.wheelHandicapHistoryIds?.includes(historyId)
+    );
+    const handicap = Number(current.wheelHandicapAdded) || 0;
+    const undoBucket = shouldUndo
+      ? (scoreRefs.length
+          ? ((Number(player.pendingNextHole?.wheelHandicap) || 0) < 1 ? "pendingNextHole" : "pendingAfterNext")
+          : foundBucket || current.handicapTargetBucket)
+      : null;
+    const updatedEntry = {
       ...current,
       undone: shouldUndo,
       ...(shouldUndo
-        ? { undoneAt: Date.now(), undoneBy: getEffectivePlayer()?.name || "Host", ...(undoBucket ? { undoBucket } : {}) }
-        : { redoneAt: Date.now(), redoneBy: getEffectivePlayer()?.name || "Host" })
+        ? {
+            undoneAt: timestamp,
+            undoneBy: decidedBy,
+            ...(undoBucket ? { undoBucket } : {})
+          }
+        : { redoneAt: timestamp, redoneBy: decidedBy })
     };
-    return updatedEntry;
-  });
-  if (!tx.committed || !entrySnapshot || !updatedEntry) return false;
+    history[historyId] = updatedEntry;
 
-  const allPlayerHistory = Object.entries(freshHistMap)
-    .map(([id, entry]) => id === historyId ? { id, ...updatedEntry } : { id, ...(entry || {}) })
-    .filter((entry) => (entry.accusedId || entry.playerId) === targetPid)
-    .sort((a, b) => (a.ts || 0) - (b.ts || 0));
-  const hasYellowCardHistory = allPlayerHistory.some((entry) => entry.yellowCardSet || entry.yellowCardCleared);
-  let yellowCard = Boolean(freshPlayer?.yellowCard);
-  if (hasYellowCardHistory) {
-    yellowCard = false;
-    for (const entry of allPlayerHistory) {
-      if (entry.undone) continue;
-      if (entry.yellowCardSet) yellowCard = true;
-      if (entry.yellowCardCleared) yellowCard = false;
-    }
-  }
-
-  const appliedToLockedScore = Object.values(state.room?.holes || {}).some((hole) =>
-    hole?.scores?.[targetPid]?.wheelHandicapHistoryIds?.includes(historyId)
-  );
-  const playerTx = await fb.runTransaction(roomRef(`players/${targetPid}`), (player) => {
-    if (!player) return;
-    const direction = shouldUndo ? -1 : 1;
-    player.penaltiesTotal = Math.max(
-      0,
-      (Number(player.penaltiesTotal) || 0) + direction * (Number(entrySnapshot.penaltyPointsAdded) || 0)
-    );
-    player.courtCount = Math.max(0, (Number(player.courtCount) || 0) + direction);
-    player.yellowCard = yellowCard;
-
-    const handicap = Number(entrySnapshot.wheelHandicapAdded) || 0;
-    if (handicap > 0 && !appliedToLockedScore) {
-      const buckets = ["activeThisHole", "pendingNextHole", "pendingAfterNext"];
-      if (shouldUndo) {
-        let bucket = buckets.find((key) => player[key]?.wheelHandicapHistoryIds?.includes(historyId));
-        if (!bucket) {
-          bucket = [
-            entrySnapshot.handicapTargetBucket,
-            "pendingAfterNext",
-            "pendingNextHole",
-            "activeThisHole"
-          ].find((key) => key && (Number(player[key]?.wheelHandicap) || 0) >= handicap);
-        }
-        if (bucket) {
-          player[bucket].wheelHandicap = Math.max(0, (Number(player[bucket].wheelHandicap) || 0) - handicap);
-          player[bucket].wheelHandicapHistoryIds = (player[bucket].wheelHandicapHistoryIds || [])
-            .filter((id) => id !== historyId);
-        }
-      } else {
-        const bucket = entrySnapshot.undoBucket || entrySnapshot.handicapTargetBucket || "pendingNextHole";
-        player[bucket] = player[bucket] || {};
-        player[bucket].wheelHandicap = (Number(player[bucket].wheelHandicap) || 0) + handicap;
-        const ids = player[bucket].wheelHandicapHistoryIds || [];
-        if (!ids.includes(historyId)) player[bucket].wheelHandicapHistoryIds = [...ids, historyId];
+    const allPlayerHistory = Object.entries(history)
+      .map(([id, entry]) => ({ id, ...(entry || {}) }))
+      .filter((entry) => (entry.accusedId || entry.playerId) === targetPid)
+      .sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    const hasYellowCardHistory = allPlayerHistory.some((entry) => entry.yellowCardSet || entry.yellowCardCleared);
+    let yellowCard = Boolean(player.yellowCard);
+    if (hasYellowCardHistory) {
+      yellowCard = false;
+      for (const entry of allPlayerHistory) {
+        if (entry.undone) continue;
+        if (entry.yellowCardSet) yellowCard = true;
+        if (entry.yellowCardCleared) yellowCard = false;
       }
     }
-    return player;
+
+    const nextPlayer = { ...player, yellowCard };
+    const direction = shouldUndo ? -1 : 1;
+    nextPlayer.penaltiesTotal = Math.max(
+      0,
+      (Number(player.penaltiesTotal) || 0) + direction * (Number(current.penaltyPointsAdded) || 0)
+    );
+    nextPlayer.courtCount = Math.max(0, (Number(player.courtCount) || 0) + direction);
+
+    if (handicap > 0) {
+      if (shouldUndo) {
+        if (foundBucket) {
+          const bucket = { ...nextPlayer[foundBucket] };
+          bucket.wheelHandicap = Math.max(0, (Number(bucket.wheelHandicap) || 0) - handicap);
+          bucket.wheelHandicapHistoryIds = (bucket.wheelHandicapHistoryIds || []).filter((id) => id !== historyId);
+          nextPlayer[foundBucket] = bucket;
+        }
+        for (const [holeId, hole] of scoreRefs) {
+          const score = { ...hole.scores[targetPid] };
+          const previousPreload = Number(score.preloadApplied) || 0;
+          const previousOriginalPreload = Number(score.originalPreload ?? previousPreload) || 0;
+          score.wheelHandicapHistoryIds = (score.wheelHandicapHistoryIds || []).filter((id) => id !== historyId);
+          score.preloadApplied = Math.max(0, previousPreload - handicap);
+          score.originalPreload = Math.max(0, previousOriginalPreload - handicap);
+          if (!score.skipped && !score.kulanzSkip && !score.fullSpill && !score.deliberateSpill) {
+            score.effectiveScore = calcHoleDrinkScore({
+              actualSips: score.actualSips,
+              preloadApplied: score.preloadApplied,
+              par: hole.par,
+              deckel: hole.deckel,
+              drinkCategory: hole.drinkCategory,
+              hasGegenwind: Boolean(score.hasGegenwind)
+            });
+          }
+          hole.scores[targetPid] = score;
+          affectedHoleIds.push(holeId);
+        }
+      } else if (!scoreRefs.length) {
+        let bucket = updatedEntry.undoBucket || current.handicapTargetBucket || "pendingNextHole";
+        if (bucket === "activeThisHole") {
+          bucket = (Number(nextPlayer.pendingNextHole?.wheelHandicap) || 0) < 1
+            ? "pendingNextHole"
+            : "pendingAfterNext";
+          redirectedToPending = true;
+        }
+        nextPlayer[bucket] = { ...(nextPlayer[bucket] || {}) };
+        const ids = nextPlayer[bucket].wheelHandicapHistoryIds || [];
+        if (!ids.includes(historyId)) {
+          nextPlayer[bucket].wheelHandicap =
+            (Number(nextPlayer[bucket].wheelHandicap) || 0) + handicap;
+          nextPlayer[bucket].wheelHandicapHistoryIds = [...ids, historyId];
+        }
+      }
+    }
+    room.players[targetPid] = nextPlayer;
+    return room;
   });
-  if (!playerTx.committed) throw new Error("Spielerwerte für Undo/Redo konnten nicht aktualisiert werden.");
+  if (!tx.committed || !entrySnapshot) return false;
+  for (const holeId of affectedHoleIds) await reconcileEvaluatedHole(holeId);
 
   if (!silent) {
     const playerName = state.room?.players?.[targetPid]?.name || "Spieler";
     const verb = shouldUndo ? "Undo" : "Redo";
+    const restoredHandicap = Number(entrySnapshot.wheelHandicapAdded) || 0;
     await addFeed("court", `${verb}: ${playerName} (${entrySnapshot.label || entrySnapshot.reason}).`, true, { playerId: targetPid });
-    showToast(shouldUndo ? "Urteil rückgängig gemacht" : "Urteil wiederhergestellt", "success");
+    showToast(
+      shouldUndo
+        ? "Urteil rückgängig gemacht"
+        : redirectedToPending || restoredHandicap > 0
+          ? "Urteil wiederhergestellt; Handicap für ein kommendes Loch vorgemerkt."
+          : "Urteil wiederhergestellt",
+      "success"
+    );
   }
   return true;
 }
@@ -2169,7 +2663,7 @@ function openPlayerCleanupModal(targetPid) {
               <div class="text-xs"><strong>${escapeHtml(state.room.players?.[h.accusedId]?.name || h.playerName || "?")}:</strong> ${escapeHtml(h.label || h.reason)}</div>
               <div class="text-xs dim">${escapeHtml(h.reason || "")} · ${formatTime(h.ts)}</div>
             </div>
-            <button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-cleanup-undo="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">${h.undone ? "Redo" : "Undo"}</button>
+            <button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-cleanup-undo="${escapeHtml(String(h.id))}" data-should-undo="${!h.undone}">${h.undone ? "Redo" : "Undo"}</button>
           </div>
         `).join("") : `<div class="text-xs dim">Keine Meldungen gegen andere.</div>`}
       </div>
@@ -2185,7 +2679,7 @@ function openPlayerCleanupModal(targetPid) {
               <div class="text-xs"><strong>${escapeHtml(h.emoji || "⚖️")} ${escapeHtml(h.label || h.reason)}</strong></div>
               <div class="text-xs dim">${escapeHtml(h.reason || "")} · ${formatTime(h.ts)}</div>
             </div>
-            <button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-cleanup-undo="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">${h.undone ? "Redo" : "Undo"}</button>
+            <button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-cleanup-undo="${escapeHtml(String(h.id))}" data-should-undo="${!h.undone}">${h.undone ? "Redo" : "Undo"}</button>
           </div>
         `).join("") : `<div class="text-xs dim">Keine Urteile oder Fix-Strafen.</div>`}
       </div>
@@ -2197,18 +2691,18 @@ function openPlayerCleanupModal(targetPid) {
             const sc = h.scores[targetPid];
             return `
               <div class="cleanup-item">
-                <div class="text-xs"><strong>Loch ${h.order}:</strong> ${escapeHtml(h.name)} (${formatScore(sc.effectiveScore)})</div>
+                <div class="text-xs"><strong>Loch ${escapeHtml(String(h.order))}:</strong> ${escapeHtml(h.name)} (${escapeHtml(formatScore(sc.effectiveScore))})</div>
                 <div class="row">
-                  <button type="button" class="btn btn-secondary btn-sm" data-cleanup-edit-score="${escapeHtml(h.id)}">Ändern</button>
-                  <button type="button" class="btn btn-danger btn-sm" data-cleanup-del-score="${escapeHtml(h.id)}">Löschen</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-cleanup-edit-score="${escapeHtml(String(h.id))}">Ändern</button>
+                  <button type="button" class="btn btn-danger btn-sm" data-cleanup-del-score="${escapeHtml(String(h.id))}">Löschen</button>
                 </div>
               </div>
             `;
           }).join("") || `<div class="text-xs dim">Keine gespeicherten Scores.</div>`}
           ${playerCheckIns.map((h) => `
             <div class="cleanup-item">
-              <div class="text-xs">Check-in · Loch ${h.order}: ${escapeHtml(h.name)}</div>
-              <button type="button" class="btn btn-secondary btn-sm" data-cleanup-del-checkin="${escapeHtml(h.id)}">Entfernen</button>
+              <div class="text-xs">Check-in · Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}</div>
+              <button type="button" class="btn btn-secondary btn-sm" data-cleanup-del-checkin="${escapeHtml(String(h.id))}">Entfernen</button>
             </div>
           `).join("")}
         </div>
@@ -2222,7 +2716,7 @@ function openPlayerCleanupModal(targetPid) {
         ${feedMatches.length ? visibleFeedMatches.map((ev) => `
           <div class="cleanup-item">
             <div class="text-xs">${escapeHtml(ev.text || "")} <span class="dim">· ${formatTime(ev.ts)}</span></div>
-            <button type="button" class="btn btn-secondary btn-sm" data-cleanup-del-feed="${escapeHtml(ev.id)}">✕</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-cleanup-del-feed="${escapeHtml(String(ev.id))}">✕</button>
           </div>
         `).join("") : `<div class="text-xs dim">Keine passenden Feed-Einträge.</div>`}
       </div>
@@ -2238,16 +2732,27 @@ function openPlayerCleanupModal(targetPid) {
           danger: true
         });
         if (!ok) return;
-        await fb.set(roomRef("court/activeCase"), null);
+        if (!state.isHost) {
+          showToast("Admin-Rechte fehlen.", "error");
+          return;
+        }
+        const cleared = await clearActiveCourtCase(openCase.caseId);
+        if (!cleared) {
+          showToast("Der Gerichts-Fall wurde inzwischen geändert.", "error");
+          return;
+        }
         await addFeed("court", `Host hat den offenen Gerichts-Fall (bez. ${player.name}) abgebrochen.`, true, { playerId: targetPid });
         openPlayerCleanupModal(targetPid);
       });
 
       $$("[data-cleanup-undo]", root).forEach((btn) => {
         btn.addEventListener("click", async () => {
-          btn.disabled = true;
-          await applyHistoryUndoState(btn.dataset.cleanupUndo, btn.dataset.shouldUndo === "true");
-          openPlayerCleanupModal(targetPid);
+          const saved = await runSafeAction(
+            btn,
+            () => applyHistoryUndoState(btn.dataset.cleanupUndo, btn.dataset.shouldUndo === "true"),
+            "Undo/Redo konnte nicht gespeichert werden."
+          );
+          if (saved) openPlayerCleanupModal(targetPid);
         });
       });
 
@@ -2260,6 +2765,10 @@ function openPlayerCleanupModal(targetPid) {
           danger: true
         });
         if (!ok) return;
+        if (!state.isHost) {
+          showToast("Admin-Rechte fehlen.", "error");
+          return;
+        }
         for (const h of asAccuserActive) {
           await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true });
         }
@@ -2277,6 +2786,10 @@ function openPlayerCleanupModal(targetPid) {
           danger: true
         });
         if (!ok) return;
+        if (!state.isHost) {
+          showToast("Admin-Rechte fehlen.", "error");
+          return;
+        }
         for (const h of asAccusedActive) {
           await applyHistoryUndoState(h.id, true, { skipConfirm: true, silent: true });
         }
@@ -2300,6 +2813,10 @@ function openPlayerCleanupModal(targetPid) {
             danger: true
           });
           if (!ok) return;
+          if (!state.isHost) {
+            showToast("Admin-Rechte fehlen.", "error");
+            return;
+          }
           await adminRemovePlayerScore(hid, targetPid);
           openPlayerCleanupModal(targetPid);
         });
@@ -2307,8 +2824,13 @@ function openPlayerCleanupModal(targetPid) {
 
       $$("[data-cleanup-del-checkin]", root).forEach((btn) => {
         btn.addEventListener("click", async () => {
+          if (!state.isHost) {
+            showToast("Admin-Rechte fehlen.", "error");
+            return;
+          }
           const hid = btn.dataset.cleanupDelCheckin;
           await fb.remove(roomRef(`holes/${hid}/checkIns/${targetPid}`));
+          checkInFeedKeys.delete(`${state.roomCode}:${hid}:${targetPid}`);
           showToast("Check-in entfernt", "success");
           openPlayerCleanupModal(targetPid);
         });
@@ -2316,6 +2838,10 @@ function openPlayerCleanupModal(targetPid) {
 
       $$("[data-cleanup-del-feed]", root).forEach((btn) => {
         btn.addEventListener("click", async () => {
+          if (!state.isHost) {
+            showToast("Admin-Rechte fehlen.", "error");
+            return;
+          }
           await fb.remove(roomRef(`liveFeed/${btn.dataset.cleanupDelFeed}`));
           openPlayerCleanupModal(targetPid);
         });
@@ -2330,6 +2856,10 @@ function openPlayerCleanupModal(targetPid) {
           danger: true
         });
         if (!ok) return;
+        if (!state.isHost) {
+          showToast("Admin-Rechte fehlen.", "error");
+          return;
+        }
         const updates = {};
         feedMatches.forEach((ev) => { updates[`liveFeed/${ev.id}`] = null; });
         await fb.update(roomRef(), updates);
@@ -2347,6 +2877,10 @@ function hideCourtOverlay() {
   if (activeSpinRafId) {
     cancelAnimationFrame(activeSpinRafId);
     activeSpinRafId = null;
+  }
+  if (clapperResetTimer) {
+    clearTimeout(clapperResetTimer);
+    clapperResetTimer = null;
   }
   const root = $("#court-modal-root");
   root.classList.add("hidden");
@@ -2369,11 +2903,15 @@ function syncCourtOverlay() {
   }
 
   if (!activeCase || activeCase.status !== "spinning") {
+    wheelFinalizeErrorSpinId = null;
     if (wheelFinalizeTimer) {
       clearTimeout(wheelFinalizeTimer);
       wheelFinalizeTimer = null;
     }
     activeSpinTimerId = null;
+  }
+  if (activeCase?.status === "spinning" && wheelFinalizeErrorSpinId !== activeCase.spinId) {
+    wheelFinalizeErrorSpinId = null;
   }
 
   $("#btn-petz").classList.toggle("is-live", Boolean(activeCase && activeCase.status !== "resolved"));
@@ -2402,20 +2940,29 @@ function syncCourtOverlay() {
   const canSpin = state.isHost || isAccused;
   const canDirect = state.isHost;
 
-  if (activeCase.status === "spinning" && activeCase.spinId && activeSpinTimerId !== activeCase.spinId) {
+  if (activeCase.status === "spinning" && activeCase.spinId &&
+      activeSpinTimerId !== activeCase.spinId && wheelFinalizeErrorSpinId !== activeCase.spinId) {
     activeSpinTimerId = activeCase.spinId;
     const spinId = activeCase.spinId;
-    const startedAt = Number(activeCase.spinStartedAt) || Date.now();
+    const startedAt = Number(activeCase.spinStartedAt) || serverNow();
     const isPrimary = activeCase.spinnerId === effectivePlayerId() || activeCase.spinnerId === state.playerId;
     const targetMs = WHEEL_SPIN_DURATION_MS + WHEEL_HOLD_MS + (isPrimary ? 0 : 850);
-    const delay = Math.max(250, targetMs - (Date.now() - startedAt));
+    const delay = Math.max(250, targetMs - (serverNow() - startedAt));
     if (wheelFinalizeTimer) clearTimeout(wheelFinalizeTimer);
     wheelFinalizeTimer = setTimeout(async () => {
+      if (serverNow() - startedAt < targetMs) {
+        activeSpinTimerId = null;
+        syncCourtOverlay();
+        return;
+      }
       const slice = WHEEL_SLICES[activeCase.targetSliceIdx];
       if (!slice) {
         activeSpinTimerId = null;
+        wheelFinalizeErrorSpinId = spinId;
+        state.renderedCourtKey = null;
         console.error("Ungültiges Glücksrad-Ergebnis:", activeCase.targetSliceIdx);
         showToast("Glücksrad-Ergebnis konnte nicht geladen werden.", "error");
+        syncCourtOverlay();
         return;
       }
       try {
@@ -2425,10 +2972,14 @@ function syncCourtOverlay() {
           resolutionType: "wheel",
           outcome: slice
         });
+        wheelFinalizeErrorSpinId = null;
       } catch (error) {
         activeSpinTimerId = null;
+        wheelFinalizeErrorSpinId = spinId;
+        state.renderedCourtKey = null;
         console.error("Glücksrad-Urteil konnte nicht gebucht werden:", error);
-        showToast("Glücksrad-Urteil konnte nicht gespeichert werden.", "error");
+        showToast("Glücksrad-Urteil fehlgeschlagen. Du kannst es erneut versuchen oder den Fall abbrechen.", "error");
+        syncCourtOverlay();
       }
     }, delay);
   }
@@ -2441,7 +2992,7 @@ function syncCourtOverlay() {
   root.classList.remove("hidden");
   root.setAttribute("aria-hidden", "false");
 
-  const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}`;
+  const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}|${activeCase.status === "spinning" ? "" : `${Boolean(accused?.yellowCard)}|${settings.petzMode}`}`;
 
   if (state.renderedCourtKey === key) return;
   state.renderedCourtKey = key;
@@ -2519,21 +3070,21 @@ function syncCourtOverlay() {
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-secondary" data-action="dismiss-court">Im Hintergrund weiterdrehen</button>
+          ${wheelFinalizeErrorSpinId === activeCase.spinId ? `<button type="button" class="btn btn-gold" data-action="court-retry-finalize">Urteil erneut versuchen</button>` : ""}
+          ${state.isHost ? `<button type="button" class="btn btn-danger" data-action="court-cancel">Spin abbrechen (für alle)</button>` : ""}
         </div>
       </div>
     `;
 
     const targetRot = Number(activeCase.targetRotation) || 2160;
-    const startedAt = Number(activeCase.spinStartedAt) || Date.now();
+    const startedAt = Number(activeCase.spinStartedAt) || serverNow();
     const rotEl = $("#live-wheel-rotator", root);
     const ptrEl = $("#live-wheel-pointer", root);
     const statusEl = $("#live-wheel-status", root);
     const step = 360 / WHEEL_SLICES.length;
     let lastPeg = -1;
-    let clapperResetTimer = null;
-
     const tickFrame = () => {
-      const elapsed = Date.now() - startedAt;
+      const elapsed = serverNow() - startedAt;
       const t = Math.min(1, Math.max(0, elapsed / WHEEL_SPIN_DURATION_MS));
       const angle = wheelEaseSuspense(t) * targetRot;
       if (rotEl) rotEl.style.transform = `rotate(${angle.toFixed(2)}deg)`;
@@ -2545,7 +3096,10 @@ function syncCourtOverlay() {
           void ptrEl.offsetWidth;
           ptrEl.classList.add("wheel-clapper-hit");
           if (clapperResetTimer) clearTimeout(clapperResetTimer);
-          clapperResetTimer = setTimeout(() => ptrEl.classList.remove("wheel-clapper-hit"), 95);
+          clapperResetTimer = setTimeout(() => {
+            ptrEl.classList.remove("wheel-clapper-hit");
+            clapperResetTimer = null;
+          }, 95);
         }
         lastPeg = peg;
       }
@@ -2751,6 +3305,11 @@ function openLiveFeedModal() {
 function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
   const listEl = $("#live-feed-modal-list");
   if (!listEl) return;
+  const activeElement = document.activeElement;
+  const focusedFilter = activeElement instanceof Element &&
+    activeElement.matches("[data-action='set-feed-filter']")
+    ? activeElement.dataset.filter
+    : null;
   const wasNearBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 64;
   const entries = getSortedFeedEntries(liveFeedFilter);
 
@@ -2761,6 +3320,7 @@ function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
   if (filterWrap) filterWrap.innerHTML = buildFeedFilterBarHtml();
 
   if (forceScrollBottom || wasNearBottom) listEl.scrollTop = listEl.scrollHeight;
+  if (focusedFilter) $(`[data-action='set-feed-filter'][data-filter='${focusedFilter}']`)?.focus();
 }
    function openDrinkInfoModal(focusCategory = null) {
   const rows = DRINK_ORDER.map((key) => {
@@ -2831,12 +3391,12 @@ function getBaseUrl() {
 function openRoomInfoModal() {
   const base = getBaseUrl();
   const inviteUrl = `${base}?room=${encodeURIComponent(state.roomCode)}`;
-  const backupUrl = `${base}?room=${encodeURIComponent(state.roomCode)}&player=${encodeURIComponent(state.playerId)}`;
+  const me = state.room?.players?.[state.playerId];
+  const backupTokenParam = me?.backupToken ? `&token=${encodeURIComponent(me.backupToken)}` : "";
+  const backupUrl = `${base}?room=${encodeURIComponent(state.roomCode)}&player=${encodeURIComponent(state.playerId)}${backupTokenParam}`;
   const waText = encodeURIComponent(`Komm ins Pub-Golf-Turnier!\nRaum-Code: ${state.roomCode}\nLink: ${inviteUrl}`);
   const waUrl = `https://wa.me/?text=${waText}`;
   const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=190x190&margin=8&data=${encodeURIComponent(inviteUrl)}`;
-  const me = state.room?.players?.[state.playerId];
-
   openModal({
     title: `Raum ${state.roomCode}`,
     bodyHtml: `
@@ -2858,7 +3418,7 @@ function openRoomInfoModal() {
         <button type="button" class="btn btn-secondary btn-sm btn-block mt-2" data-action="copy-text" data-copy="${escapeHtml(backupUrl)}" data-label="Backup-Link kopiert">Eigenen Spieler-Link kopieren</button>
       </div>
 
-      ${state.isHost ? `
+      ${state.isPinHost ? `
         <div class="card" style="padding:12px;border-color:var(--border-gold);">
           <div class="text-sm text-gold"><strong>Host-Zugang (Admin-PIN)</strong></div>
           <p class="text-xs muted mt-1">PIN auf diesem Gerät dauerhaft gespeichert: <strong class="tabular">${escapeHtml(state.room?.meta?.adminPin || "----")}</strong> (nur für Notfall-Übernahme auf fremdem Handy).</p>
@@ -2891,27 +3451,34 @@ function openConfirmLockModal(holeId, { actualSips, skipped }) {
     ? "Wirklich aufgeben (Skip)?"
     : `Sicher? ${actualSips} Schluck${actualSips === 1 ? "" : "e"} eintragen?`;
   const sub = skipped
-    ? `Dein Loch-Score wird fix auf <strong>+${score}</strong> gesetzt und danach gesperrt.`
-    : `${preload > 0 ? `Inkl. +${preload} Handicap-Vorbelastung ergibt das ` : "Das ergibt "}<strong>${formatScore(score)}</strong> auf deiner Scorecard. Nach dem Bestätigen ist das Loch für dich gesperrt.`;
+    ? `Dein Loch-Score wird fix auf <strong>+${escapeHtml(String(score))}</strong> gesetzt und danach gesperrt.`
+    : `${preload > 0 ? `Inkl. +${escapeHtml(String(preload))} Handicap-Vorbelastung ergibt das ` : "Das ergibt "}<strong>${escapeHtml(formatScore(score))}</strong> auf deiner Scorecard. Nach dem Bestätigen ist das Loch für dich gesperrt.`;
 
   openModal({
     title: `Loch ${h.order}: ${h.name}`,
     bodyHtml: `
       <div class="kpi-box" style="padding:18px;">
-        <div class="kpi-value ${score < 0 ? "text-good" : score > 0 ? "text-bad" : ""}">${formatScore(score)}</div>
+        <div class="kpi-value ${score < 0 ? "text-good" : score > 0 ? "text-bad" : ""}">${escapeHtml(formatScore(score))}</div>
         <div class="kpi-label mt-1">${escapeHtml(headline)}</div>
       </div>
       <p class="text-sm muted">${sub}</p>
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
-      <button type="button" class="btn ${skipped ? "btn-danger" : "btn-gold"}" data-action="confirm-lock-score" data-hole-id="${holeId}" data-sips="${actualSips}" data-skipped="${skipped ? "1" : "0"}">Bestätigen</button>
+      <button type="button" class="btn ${skipped ? "btn-danger" : "btn-gold"}" data-action="confirm-lock-score" data-hole-id="${escapeHtml(String(holeId))}" data-sips="${escapeHtml(String(actualSips))}" data-skipped="${skipped ? "1" : "0"}">Bestätigen</button>
     `
   });
 }
 
 function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null, lng = null } = {}) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Löcher bearbeiten.", "error");
+    return;
+  }
   const isEdit = Boolean(existingHole);
+  const hasLockedScores = Boolean(
+    existingHole && Object.values(existingHole.scores || {}).some((score) => score?.locked === true)
+  );
   const existingDrinkCategory = existingHole?.drinkCategory || "normal";
   const currentCategory = existingHole?.category ||
     DRINK_CATEGORIES[existingDrinkCategory]?.label ||
@@ -2940,7 +3507,7 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
       <input id="hole-name" type="text" class="input" maxlength="36" value="${escapeHtml(existingHole?.name || "")}" placeholder="z. B. Clubhaus Bar" />
 
       <label class="field-label" for="hole-category" style="margin-top:10px;">Kategorie</label>
-      <select id="hole-category" class="input">${categoryOptions}</select>
+      <select id="hole-category" class="input" ${hasLockedScores ? "disabled" : ""}>${categoryOptions}</select>
 
       <label class="field-label" for="hole-drink" style="margin-top:10px;">Getränk (für dieses Loch)</label>
       <input id="hole-drink" type="text" class="input" list="drink-presets-list"
@@ -2954,13 +3521,14 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
       <div class="grid-2" style="margin-top:10px;">
         <div>
           <label class="field-label" for="hole-par">Par (Schlucke)</label>
-          <input id="hole-par" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.par ?? currentDefaults.par))}" />
+          <input id="hole-par" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.par ?? currentDefaults.par))}" ${hasLockedScores ? "disabled" : ""} />
         </div>
         <div>
           <label class="field-label" for="hole-cap">Deckel (+)</label>
-          <input id="hole-cap" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.cap ?? existingHole?.deckel ?? currentDefaults.cap))}" />
+          <input id="hole-cap" type="number" min="1" max="15" class="input" value="${escapeHtml(String(existingHole?.cap ?? existingHole?.deckel ?? currentDefaults.cap))}" ${hasLockedScores ? "disabled" : ""} />
         </div>
       </div>
+      ${hasLockedScores ? `<div class="field-hint">Par, Deckel und Kategorie sind gesperrt, weil bereits ein Score auf diesem Loch gesperrt ist.</div>` : ""}
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
@@ -2980,6 +3548,10 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
   });
 
   $("#hole-save-btn")?.addEventListener("click", async () => {
+    if (!state.isHost) {
+      showToast("Admin-Rechte fehlen.", "error");
+      return;
+    }
     const name = $("#hole-name")?.value?.trim() || "";
     if (!name) return showToast("Bitte Namen eingeben.", "error");
     const category = categoryEl?.value || "Normal";
@@ -2996,8 +3568,11 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
       cancelText: "Abbrechen"
     });
     if (!ok) return;
+    if (!state.isHost) {
+      showToast("Admin-Rechte fehlen.", "error");
+      return;
+    }
 
-    closeModal();
     if (isEdit) {
       await fb.update(roomRef(`holes/${existingHole.id}`), {
         name,
@@ -3009,6 +3584,7 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
         deckel: cap,
         cap
       });
+      closeModal();
       await addFeed("hole", `Loch ${existingHole.order} angepasst: ${name}${drink ? ` (${drink})` : ""}`, true);
       showToast("Loch aktualisiert", "success");
       return;
@@ -3026,6 +3602,7 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
       lat,
       lng
     });
+    closeModal();
     state.pinMode = null;
     setLeafletPinningClass(false);
   });
@@ -3068,6 +3645,10 @@ function openTabuEditModal(uid, currentWords = []) {
 }
 
 function openAdminEditScoreModal(holeId, targetPid) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Scores korrigieren.", "error");
+    return;
+  }
   const h = state.room?.holes?.[holeId];
   const p = state.room?.players?.[targetPid];
   if (!h || !p) return;
@@ -3086,21 +3667,21 @@ function openAdminEditScoreModal(holeId, targetPid) {
   openModal({
     title: "Admin: Score ändern",
     bodyHtml: `
-      <div class="text-sm muted"><strong>${escapeHtml(p.name)}</strong> · Loch ${h.order}: ${escapeHtml(h.name)} (Par ${h.par}, Deckel +${h.deckel})</div>
+      <div class="text-sm muted"><strong>${escapeHtml(p.name)}</strong> · Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)} (Par ${escapeHtml(String(h.par))}, Deckel +${escapeHtml(String(h.deckel))})</div>
       <div class="field">
         <label for="edit-score-mode">Art des Eintrags</label>
         <select id="edit-score-mode" class="select">
           <option value="normal" ${currentMode === "normal" ? "selected" : ""}>Normale Schlücke</option>
-          <option value="skip" ${currentMode === "skip" ? "selected" : ""}>Skip / Aufgeben (+${skipPts})</option>
-          <option value="kulanz" ${currentMode === "kulanz" ? "selected" : ""}>Kulanz-Skip (+${h.deckel})</option>
-          <option value="fullspill" ${currentMode === "fullspill" ? "selected" : ""}>Volles Glas verschüttet (+${skipPts})</option>
-          <option value="deliberate" ${currentMode === "deliberate" ? "selected" : ""}>Absichtlich umgeworfen (+${skipPts})</option>
+          <option value="skip" ${currentMode === "skip" ? "selected" : ""}>Skip / Aufgeben (+${escapeHtml(String(skipPts))})</option>
+          <option value="kulanz" ${currentMode === "kulanz" ? "selected" : ""}>Kulanz-Skip (+${escapeHtml(String(h.deckel))})</option>
+          <option value="fullspill" ${currentMode === "fullspill" ? "selected" : ""}>Volles Glas verschüttet (+${escapeHtml(String(skipPts))})</option>
+          <option value="deliberate" ${currentMode === "deliberate" ? "selected" : ""}>Absichtlich umgeworfen (+${escapeHtml(String(skipPts))})</option>
         </select>
-        <small class="field-hint">Volles Glas verschüttet &amp; absichtlich geben Deckel + 3 (+${skipPts}). Kulanz-Skip gilt separat bei mündlicher Kulanz (+${h.deckel}).</small>
+        <small class="field-hint">Volles Glas verschüttet &amp; absichtlich geben Deckel + 3 (+${escapeHtml(String(skipPts))}). Kulanz-Skip gilt separat bei mündlicher Kulanz (+${escapeHtml(String(h.deckel))}).</small>
       </div>
       <div class="field" id="edit-sips-wrap">
         <label for="edit-score-sips">Tatsächliche Schlücke (ohne Handicap)</label>
-        <input id="edit-score-sips" class="input tabular" type="number" min="1" max="30" value="${sc.actualSips || h.par}" />
+        <input id="edit-score-sips" class="input tabular" type="number" min="1" max="30" value="${escapeHtml(String(sc.actualSips || h.par))}" />
       </div>
     `,
     footerHtml: `
@@ -3114,15 +3695,19 @@ function openAdminEditScoreModal(holeId, targetPid) {
       sync();
       modeSel.addEventListener("change", sync);
       $("#btn-save-admin-score", root).addEventListener("click", async () => {
+        if (!state.isHost) {
+          showToast("Admin-Rechte fehlen.", "error");
+          return;
+        }
         const mode = modeSel.value;
-        await adminUpdatePlayerScore(holeId, targetPid, {
+        const saved = await adminUpdatePlayerScore(holeId, targetPid, {
           actualSips: Number($("#edit-score-sips", root).value),
           skipped: mode === "skip",
           kulanzSkip: mode === "kulanz",
           fullSpill: mode === "fullspill",
           deliberateSpill: mode === "deliberate"
         });
-        closeModal();
+        if (saved) closeModal();
       });
     }
   });
@@ -3152,10 +3737,10 @@ function renderAll() {
   $$(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.nav === state.tab));
   $$(".tab-view").forEach((view) => view.classList.toggle("active", view.dataset.tab === state.tab));
 
-  renderRouteTab();
-  renderScorecardTab();
-  renderCardsTab();
-  renderRulesTab();
+  if (state.tab === "route") renderRouteTab();
+  else if (state.tab === "scorecard") renderScorecardTab();
+  else if (state.tab === "cards") renderCardsTab();
+  else if (state.tab === "rules") renderRulesTab();
   refreshLiveFeedModalIfOpen();
 }
 
@@ -3164,7 +3749,7 @@ function renderPlayerBadges(p) {
   if (p.paused) badges.push(`<span class="badge">Pausiert</span>`);
   if (p.isNonAlcoholic) badges.push(`<span class="badge badge-blue">Alkoholfrei</span>`);
   if (p.dresscodeApplied) badges.push(`<span class="badge badge-green">Dresscode −1</span>`);
-  if ((p.crowns || 0) > 0) badges.push(`<span class="badge badge-gold">👑 ${p.crowns}</span>`);
+  if ((p.crowns || 0) > 0) badges.push(`<span class="badge badge-gold">👑 ${escapeHtml(String(p.crowns))}</span>`);
   if (p.yellowCard) badges.push(`<span class="badge badge-yellow">🟡 Gelb</span>`);
   if (p.activeThisHole?.cardBlocked || p.pendingNextHole?.cardBlocked) {
     badges.push(`<span class="badge badge-red">🔒 Sperre</span>`);
@@ -3180,16 +3765,20 @@ function renderPlayerBadges(p) {
 
 function renderRouteTab() {
   const root = $("#view-route");
+  if (mapSearchComposing && document.activeElement?.id !== "map-search-input") {
+    mapSearchComposing = false;
+  }
+  if (mapSearchComposing && document.activeElement?.id === "map-search-input") return;
   const activeElement = document.activeElement;
   const wasSearching = activeElement?.id === "map-search-input";
   const selStart = wasSearching ? activeElement.selectionStart : null;
+  const selEnd = wasSearching ? activeElement.selectionEnd : null;
   const holes = getSortedHoles(state.room);
   const settings = getSettings();
   const me = getEffectivePlayer();
   const pid = effectivePlayerId();
   const myScoreBreakdown = computePlayerScoreBreakdown(state.room, pid);
   const activePlayers = getActivePlayerEntries();
-  const currentHole = holes.find((h) => h.id === state.expandedHoleId) || holes[0];
   const ruleChooserId = getLatestRuleChooserId();
   const canPickRule = state.isHost || pid === ruleChooserId;
   const activeFifo = getActiveFifoList();
@@ -3198,7 +3787,7 @@ function renderRouteTab() {
   // Hybrid-Karten-Card (Golfplatz-SVG / Leaflet-Straßenkarte)
   const pinHintBar = state.pinMode
     ? `<div class="pin-hint-bar">
-         <span>${state.pinMode.mode === "new" ? "Tippe auf die Karte für ein neues Loch." : `Tippe auf die Karte für Loch ${state.room.holes?.[state.pinMode.holeId]?.order || "?"}.`}</span>
+         <span>${state.pinMode.mode === "new" ? "Tippe auf die Karte für ein neues Loch." : `Tippe auf die Karte für Loch ${escapeHtml(String(state.room.holes?.[state.pinMode.holeId]?.order || "?"))}.`}</span>
          <button type="button" class="btn btn-sm btn-secondary" data-action="cancel-pin-mode">Abbrechen</button>
        </div>`
     : "";
@@ -3238,7 +3827,7 @@ function renderRouteTab() {
     <div class="card map-shell">
       <div class="row-between">
         <span class="section-label">Hybrid-Route (${holes.length} Löcher)</span>
-        <div class="segmented cols-2" style="width:196px;">
+        <div class="segmented cols-2 map-mode-toggle">
           <button type="button" class="seg-btn ${state.mapMode === "course" ? "active" : ""}" style="padding:5px 8px;font-size:12px;" data-action="set-map-mode" data-mode="course">Golfplatz</button>
           <button type="button" class="seg-btn ${state.mapMode === "street" ? "active" : ""}" style="padding:5px 8px;font-size:12px;" data-action="set-map-mode" data-mode="street">Karte</button>
         </div>
@@ -3289,7 +3878,7 @@ function renderRouteTab() {
     const lockedCount = activePlayers.filter((p) => h.scores?.[p.id]?.locked).length;
     const maxSips = calcMaxCountedSips(h.par, h.deckel);
     const preload = getHolePreload(me);
-    const hasPin = typeof h.lat === "number" && typeof h.lng === "number";
+    const hasPin = Number.isFinite(h.lat) && Number.isFinite(h.lng);
 
     const draft = getDraftSips(h.id, pid);
     const displaySips = draft !== null ? draft : (myScore?.locked ? myScore.actualSips : 0);
@@ -3328,15 +3917,15 @@ function renderRouteTab() {
              </div>
              ${canPickRule ? `
                <div class="row-wrap mt-2">
-                 <button type="button" class="btn btn-gold btn-sm flex-1" data-action="draw-fifo-rule" data-hole-id="${h.id}">🎲 Regel ziehen</button>
-                 <button type="button" class="btn btn-secondary btn-sm" data-action="skip-fifo-step" data-hole-id="${h.id}">Überspringen</button>
+                 <button type="button" class="btn btn-gold btn-sm flex-1" data-action="draw-fifo-rule" data-hole-id="${escapeHtml(String(h.id))}">🎲 Regel ziehen</button>
+                 <button type="button" class="btn btn-secondary btn-sm" data-action="skip-fifo-step" data-hole-id="${escapeHtml(String(h.id))}">Überspringen</button>
                </div>` : ""}
            </div>`
         : "";
 
       const preloadWarn = !myScore?.locked && preload > 0
         ? `<div class="pin-hint-bar" style="background:var(--danger-soft);border-color:rgba(224,90,90,0.45);color:#f7a4a4;">
-             <span>⛳ Vorbelastung an diesem Loch aktiv: <strong>+${preload}</strong> (wird automatisch addiert)</span>
+             <span>⛳ Vorbelastung an diesem Loch aktiv: <strong>+${escapeHtml(String(preload))}</strong> (wird automatisch addiert)</span>
            </div>`
         : "";
 
@@ -3356,34 +3945,34 @@ function renderRouteTab() {
           ${stepBar}
           <div class="kpi-box" style="border-color:rgba(52,168,116,0.4);">
             <div class="text-xs text-good" style="font-weight:700;">EINGETRAGEN &amp; GESPERRT ${myScore.crown ? "· 👑 LOCH-KRONE" : ""}</div>
-            <div class="kpi-value mt-1">${formatScore(displayedScore)}</div>
-            <div class="kpi-label">${escapeHtml(resLabel)}${displayedPreload ? ` (inkl. +${displayedPreload} Handicap)` : ""}</div>
+            <div class="kpi-value mt-1">${escapeHtml(formatScore(displayedScore))}</div>
+            <div class="kpi-label">${escapeHtml(resLabel)}${displayedPreload ? ` (inkl. +${escapeHtml(String(displayedPreload))} Handicap)` : ""}</div>
           </div>
-          ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${h.id}" data-player-id="${pid}">Admin: Score korrigieren</button>` : ""}
+          ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${escapeHtml(String(h.id))}" data-player-id="${escapeHtml(String(pid))}">Admin: Score korrigieren</button>` : ""}
         `;
       } else {
         actionArea = `
           ${stepBar}
           ${preloadWarn}
-          <button type="button" class="btn ${isCheckedIn ? "btn-secondary" : "btn-primary"} btn-block" data-action="check-in" data-hole-id="${h.id}">
+          <button type="button" class="btn ${isCheckedIn ? "btn-secondary" : "btn-primary"} btn-block" data-action="check-in" data-hole-id="${escapeHtml(String(h.id))}">
             ${isCheckedIn ? "✓ Eingecheckt" : "Hier einchecken"}
           </button>
           ${ruleStepBox}
           <div class="stepper">
-            <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${h.id}" data-delta="-1" ${displaySips <= 0 ? "disabled" : ""} aria-label="Minus">−</button>
+            <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${escapeHtml(String(h.id))}" data-delta="-1" ${displaySips <= 0 ? "disabled" : ""} aria-label="Minus">−</button>
             <div class="stepper-display">
-              <div class="stepper-sips">${displaySips}</div>
+              <div class="stepper-sips">${escapeHtml(String(displaySips))}</div>
               <div class="stepper-score">
                 ${previewScore !== null
-                  ? `Score: <strong>${formatScore(previewScore)}</strong>${displaySips >= maxSips ? " (Deckel)" : ""}`
-                  : `Schlücke wählen (Par ${h.par})`}
+                  ? `Score: <strong>${escapeHtml(formatScore(previewScore))}</strong>${displaySips >= maxSips ? " (Deckel)" : ""}`
+                  : `Schlücke wählen (Par ${escapeHtml(String(h.par))})`}
               </div>
             </div>
-            <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${h.id}" data-delta="1" ${displaySips >= maxSips + 2 ? "disabled" : ""} aria-label="Plus">+</button>
+            <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${escapeHtml(String(h.id))}" data-delta="1" ${displaySips >= maxSips + 2 ? "disabled" : ""} aria-label="Plus">+</button>
           </div>
           <div class="grid-2">
-            <button type="button" class="btn btn-danger" data-action="open-confirm-lock" data-hole-id="${h.id}" data-skipped="1">Skip (+${calcSkipScore(h.deckel)})</button>
-            <button type="button" class="btn btn-gold" data-action="open-confirm-lock" data-hole-id="${h.id}" data-skipped="0" ${displaySips < 1 ? "disabled" : ""}>Eintragen</button>
+            <button type="button" class="btn btn-danger" data-action="open-confirm-lock" data-hole-id="${escapeHtml(String(h.id))}" data-skipped="1">Skip (+${escapeHtml(String(calcSkipScore(h.deckel)))})</button>
+            <button type="button" class="btn btn-gold" data-action="open-confirm-lock" data-hole-id="${escapeHtml(String(h.id))}" data-skipped="0" ${displaySips < 1 ? "disabled" : ""}>Eintragen</button>
           </div>
           ${settings.cardsEnabled ? `<div class="text-xs dim">* Karten-Phase wird in Etappe 3 ergänzt.</div>` : ""}
         `;
@@ -3391,10 +3980,16 @@ function renderRouteTab() {
 
       const hostControls = state.isHost
         ? `<div class="row-wrap mt-1" style="border-top:1px solid var(--border);padding-top:10px;">
+             <div class="text-xs dim" style="width:100%;">Admin: Scores setzen / korrigieren</div>
+             ${Object.entries(state.room?.players || {}).filter(([, player]) => player && !player.removed).map(([playerId, player]) => {
+               if (playerId === pid) return "";
+               const score = h.scores?.[playerId];
+               return `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${escapeHtml(String(h.id))}" data-player-id="${escapeHtml(String(playerId))}">${escapeHtml(player.name || "Spieler")}: ${score?.locked ? "Score ändern" : "Score setzen"}</button>`;
+             }).join("")}
              <button type="button" class="btn btn-secondary btn-sm" data-action="open-hole-editor" data-hole-id="${escapeHtml(h.id)}">Loch bearbeiten</button>
-             ${!routeLocked ? `<button type="button" class="btn btn-secondary btn-sm" data-action="start-pin-move" data-hole-id="${h.id}">📍 Pin ${hasPin ? "verschieben" : "setzen"}</button>` : ""}
-             ${!h.evaluated && lockedCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="force-eval-hole" data-hole-id="${h.id}">Manuell auswerten (${lockedCount}/${activePlayers.length})</button>` : ""}
-             ${!h.evaluated && !routeLocked ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-hole" data-hole-id="${h.id}">Löschen</button>` : ""}
+             ${!routeLocked ? `             <button type="button" class="btn btn-secondary btn-sm" data-action="start-pin-move" data-hole-id="${escapeHtml(String(h.id))}">📍 Pin ${hasPin ? "verschieben" : "setzen"}</button>` : ""}
+             ${!h.evaluated && lockedCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="force-eval-hole" data-hole-id="${escapeHtml(String(h.id))}">Manuell auswerten (${lockedCount}/${activePlayers.length})</button>` : ""}
+             ${!h.evaluated && !routeLocked ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-hole" data-hole-id="${escapeHtml(String(h.id))}">Löschen</button>` : ""}
            </div>`
         : "";
 
@@ -3402,16 +3997,16 @@ function renderRouteTab() {
     }
 
     return `
-      <div class="hole-card ${isExpanded ? "is-current is-active" : ""} ${myScore?.locked ? "is-done" : ""}" id="hole-card-${h.id}">
-        <div class="hole-top" data-action="toggle-hole" data-hole-id="${h.id}" style="cursor:pointer;">
+      <div class="hole-card ${isExpanded ? "is-current is-active" : ""} ${myScore?.locked ? "is-done" : ""}" id="hole-card-${escapeHtml(String(h.id))}">
+        <div class="hole-top" data-action="toggle-hole" data-hole-id="${escapeHtml(String(h.id))}" style="cursor:pointer;">
           <div>
-            <div class="hole-num">Loch ${h.order}${h.isExtra ? " · Extra" : ""}${h.evaluated ? " · Abgeschlossen" : ""}${hasPin ? " · 📍" : ""}</div>
+            <div class="hole-num">Loch ${escapeHtml(String(h.order))}${h.isExtra ? " · Extra" : ""}${h.evaluated ? " · Abgeschlossen" : ""}${hasPin ? " · 📍" : ""}</div>
             <div class="hole-name">${escapeHtml(h.name)}</div>
-            <div class="hole-meta">${escapeHtml(h.category || getDrinkMeta(h.drinkCategory).label)} · Par ${h.par} · Deckel +${h.deckel} · ${lockedCount}/${activePlayers.length} fertig${h.drink ? ` · ${escapeHtml(h.drink)}` : ""}${h.drinkAlt ? ` · Alkoholfrei: ${escapeHtml(h.drinkAlt)}` : ""}</div>
+            <div class="hole-meta">${escapeHtml(h.category || getDrinkMeta(h.drinkCategory).label)} · Par ${escapeHtml(String(h.par))} · Deckel +${escapeHtml(String(h.deckel))} · ${lockedCount}/${activePlayers.length} fertig${h.drink ? ` · ${escapeHtml(h.drink)}` : ""}${h.drinkAlt ? ` · Alkoholfrei: ${escapeHtml(h.drinkAlt)}` : ""}</div>
           </div>
           <div class="row">
-            <button type="button" class="icon-btn" style="width:30px;height:30px;" data-action="drink-info" data-cat="${escapeHtml(h.drinkCategory)}" title="Punktetabelle">ⓘ</button>
-            ${myScore?.locked ? `<span class="badge badge-green tabular">${formatScore(myScoreItem?.points ?? myScore.effectiveScore)}</span>` : ""}
+            <button type="button" class="icon-btn hole-drink-info" data-action="drink-info" data-cat="${escapeHtml(h.drinkCategory)}" title="Punktetabelle" aria-label="Punktetabelle">ⓘ</button>
+            ${myScore?.locked ? `<span class="badge badge-green tabular">${escapeHtml(formatScore(myScoreItem?.points ?? myScore.effectiveScore))}</span>` : ""}
             <span class="dim text-sm">${isExpanded ? "▲" : "▼"}</span>
           </div>
         </div>
@@ -3449,16 +4044,26 @@ function renderRouteTab() {
     ${miniRulesBar}
     <div class="stack">${holeCards}</div>
   `;
+  updateMiniFeedStickyOffset();
 
   if (wasSearching) {
     const input = $("#map-search-input", root);
     if (input) {
       input.focus();
-      if (typeof selStart === "number") input.setSelectionRange(selStart, selStart);
+      if (typeof selStart === "number" && typeof selEnd === "number") input.setSelectionRange(selStart, selEnd);
     }
   }
-  $("#map-search-input", root)?.addEventListener("input", (event) => {
+  const searchInput = $("#map-search-input", root);
+  searchInput?.addEventListener("input", (event) => {
     state.mapSearchQuery = event.target.value;
+  });
+  searchInput?.addEventListener("compositionstart", () => {
+    mapSearchComposing = true;
+  });
+  searchInput?.addEventListener("compositionend", (event) => {
+    state.mapSearchQuery = event.target.value;
+    mapSearchComposing = false;
+    renderRouteTab();
   });
 
   // Leaflet flackerfrei im Slot verankern (nur wenn Straßenkarte aktiv)
@@ -3471,6 +4076,7 @@ function renderRouteTab() {
         myPid: pid,
         room: state.room,
         onHoleClick: (hid) => {
+          state.collapsedHoleIds.delete(hid);
           state.expandedHoleId = hid;
           renderRouteTab();
           const card = document.getElementById(`hole-card-${hid}`);
@@ -3527,7 +4133,7 @@ function renderScorecardBreakdownTable() {
           <tr>
             <th class="col-player">Spieler</th>
             ${holes.map((hole) => `
-              <th class="col-hole" title="${escapeHtml(hole.drink || hole.name || "")}">
+              <th class="col-hole" title="${escapeHtml(String(hole.drink || hole.name || ""))}">
                 L${escapeHtml(String(hole.number ?? hole.order ?? ""))}
                 <div class="text-xs dim">P${escapeHtml(String(hole.par ?? ""))}</div>
               </th>
@@ -3540,19 +4146,24 @@ function renderScorecardBreakdownTable() {
         </thead>
         <tbody>
           ${rows.map((row) => `
-            <tr class="scorecard-row" data-action="open-score-breakdown" data-player-id="${escapeHtml(row.playerId)}">
+            <tr class="scorecard-row" data-action="open-score-breakdown" data-player-id="${escapeHtml(String(row.playerId))}">
               <td class="col-player">${escapeHtml(row.playerName)}</td>
               ${holes.map((hole) => {
                 const item = row.holeItems.find((score) => score.holeId === hole.id);
-                if (!item || item.points == null) return `<td class="col-hole dim">–</td>`;
+                if (!item || item.points == null) {
+                  const editAttrs = state.isHost
+                    ? `data-action="admin-edit-score" data-hole-id="${escapeHtml(String(hole.id))}" data-player-id="${escapeHtml(String(row.playerId))}"`
+                    : "";
+                  return `<td class="col-hole dim" ${editAttrs}>–</td>`;
+                }
                 const cls = item.points < 0 ? "score-under" : item.points > 0 ? "score-over" : "";
                 const score = hole.scores?.[row.playerId];
                 const hasHcp = Number(item.preloadApplied) > 0 && !score?.skipped && !score?.kulanzSkip && !score?.fullSpill && !score?.deliberateSpill;
                 const hcpMark = hasHcp
                   ? `<span class="hole-hcp-mark" title="+${escapeHtml(String(item.preloadApplied))} Handicap im Loch eingerechnet">⛳</span>`
                   : "";
-                const editAttrs = state.isHost && score?.locked
-                  ? `data-action="admin-edit-score" data-hole-id="${escapeHtml(hole.id)}" data-player-id="${escapeHtml(row.playerId)}"`
+                const editAttrs = state.isHost
+                  ? `data-action="admin-edit-score" data-hole-id="${escapeHtml(String(hole.id))}" data-player-id="${escapeHtml(String(row.playerId))}"`
                   : "";
                 return `<td class="col-hole ${cls}" ${editAttrs}>${fmtSigned(item.points)}${hcpMark}</td>`;
               }).join("")}
@@ -3594,7 +4205,9 @@ function openScoreBreakdownModal(playerId) {
           ? "Undo"
           : item.status === "in-hole-score"
             ? "im Lochscore ⛳"
-            : "vorgemerkt";
+            : item.status === "discarded"
+              ? "verfallen"
+              : "vorgemerkt";
         return `
           <div class="breakdown-row ${item.undone ? "history-item is-undone" : ""}">
             <span class="history-text">${escapeHtml(item.label)} (${status})</span>
@@ -3644,6 +4257,8 @@ function openScoreBreakdownModal(playerId) {
 
 function renderScorecardTab() {
   const root = $("#view-scorecard");
+  const previousScorecardWrap = $(".scorecard-wrap", root);
+  const scorecardScrollLeft = previousScorecardWrap?.scrollLeft || 0;
   const standings = computeStandings(state.room);
   const holes = getSortedHoles(state.room);
   const pid = effectivePlayerId();
@@ -3653,7 +4268,7 @@ function renderScorecardTab() {
     ? `<div class="kpi-grid">
          <div class="kpi-box"><div class="kpi-value text-gold">${meRow.rank ?? "–"}</div><div class="kpi-label">Dein Platz</div></div>
          <div class="kpi-box"><div class="kpi-value ${meRow.totalScore < 0 ? "text-good" : meRow.totalScore > 0 ? "text-bad" : ""}">${formatScore(meRow.totalScore)}</div><div class="kpi-label">Gesamt</div></div>
-         <div class="kpi-box"><div class="kpi-value">${meRow.crowns || 0}</div><div class="kpi-label">Kronen</div></div>
+         <div class="kpi-box"><div class="kpi-value">${escapeHtml(String(meRow.crowns || 0))}</div><div class="kpi-label">Kronen</div></div>
        </div>`
     : "";
   const leaderboard = standings.map((row) => {
@@ -3702,6 +4317,8 @@ function renderScorecardTab() {
       ${renderScorecardBreakdownTable()}
     </div>
   `;
+  const nextScorecardWrap = $(".scorecard-wrap", root);
+  if (nextScorecardWrap) nextScorecardWrap.scrollLeft = scorecardScrollLeft;
 }
 
 function renderCardsTab() {
@@ -3733,7 +4350,7 @@ function renderRulesTab() {
           const words = entry.tabuWords || [];
           extra = `
             <div class="tabu-chip-row">${words.map((w) => `<span class="tabu-chip">🚫 ${escapeHtml(w)}</span>`).join("")}</div>
-            ${canEditTabu ? `<div class="row-wrap"><button type="button" class="btn btn-secondary btn-sm" data-action="tabu-reroll" data-uid="${entry.uid}">Neu würfeln</button><button type="button" class="btn btn-secondary btn-sm" data-action="tabu-edit" data-uid="${entry.uid}">Anpassen</button></div>` : ""}
+            ${canEditTabu ? `<div class="row-wrap"><button type="button" class="btn btn-secondary btn-sm" data-action="tabu-reroll" data-uid="${escapeHtml(String(entry.uid))}">Neu würfeln</button><button type="button" class="btn btn-secondary btn-sm" data-action="tabu-edit" data-uid="${escapeHtml(String(entry.uid))}">Anpassen</button></div>` : ""}
           `;
         } else if (def.special === "thumb") {
           const masterName = state.room.players?.[entry.thumbMasterId]?.name || "?";
@@ -3743,8 +4360,8 @@ function renderRulesTab() {
             <div class="thumb-box">
               <span>👍 Aktueller Master: <strong>${escapeHtml(masterName)}</strong>${escapeHtml(masterWarn)}</span>
               <div class="row-wrap">
-                <button type="button" class="btn btn-secondary btn-sm" data-action="thumb-rotate" data-uid="${entry.uid}">Weitergeben</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-action="handover-role" data-role-uid="${entry.uid}" data-holder-id="${escapeHtml(entry.thumbMasterId || "")}" data-role-label="Daumen-Master">Gezielt übergeben</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="thumb-rotate" data-uid="${escapeHtml(String(entry.uid))}">Weitergeben</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="handover-role" data-role-uid="${escapeHtml(String(entry.uid))}" data-holder-id="${escapeHtml(String(entry.thumbMasterId || ""))}" data-role-label="Daumen-Master">Gezielt übergeben</button>
               </div>
             </div>
           `;
@@ -3757,7 +4374,7 @@ function renderRulesTab() {
                 return names.length ? `<span class="buddy-pair">🤝 ${escapeHtml(names.join(" + "))}</span>` : "";
               }).join("")}
             </div>
-            ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="buddies-reroll" data-uid="${entry.uid}">Neu auslosen</button>` : ""}
+            ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="buddies-reroll" data-uid="${escapeHtml(String(entry.uid))}">Neu auslosen</button>` : ""}
           `;
         }
 
@@ -3768,7 +4385,7 @@ function renderRulesTab() {
                 <span class="badge badge-gold">Slot ${idx + 1}/${maxSlots}</span>
                 <span class="rule-cat-pill ${def.isLanguage ? "is-lang" : ""}">${escapeHtml(getFifoCategoryLabel(def.category))}</span>
               </div>
-              ${state.isHost ? `<button type="button" class="btn btn-ghost btn-sm text-bad" style="min-height:auto;padding:2px 6px;" data-action="fifo-remove" data-uid="${entry.uid}">Entfernen</button>` : ""}
+              ${state.isHost ? `<button type="button" class="btn btn-ghost btn-sm text-bad fifo-remove" data-action="fifo-remove" data-uid="${escapeHtml(String(entry.uid))}">Entfernen</button>` : ""}
             </div>
             <div class="card-title">${escapeHtml(def.title)}</div>
             <div class="text-xs muted">${escapeHtml(def.short)} ${escapeHtml(def.detail)}</div>
@@ -3793,7 +4410,7 @@ function renderRulesTab() {
                  </div>
                  <div class="text-xs dim mt-1">${escapeHtml(r.short)}</div>
                </div>
-               ${state.isHost && !isAct && maxSlots > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="fifo-activate-manual" data-rule-id="${r.id}">Aktiv</button>` : ""}
+               ${state.isHost && !isAct && maxSlots > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="fifo-activate-manual" data-rule-id="${escapeHtml(String(r.id))}">Aktiv</button>` : ""}
              </div>
            `;
          }).join("")}
@@ -3843,7 +4460,7 @@ function renderRulesTab() {
                     <div class="text-xs dim">${escapeHtml(h.reason)}${accuserName ? ` · gemeldet von ${escapeHtml(accuserName)}` : ""} · ${formatTime(h.ts)}</div>
                   </div>
                   ${state.isHost
-                    ? `<button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-action="court-history-toggle" data-history-id="${escapeHtml(h.id)}" data-should-undo="${!h.undone}">
+                    ? `<button type="button" class="btn ${h.undone ? "btn-secondary" : "btn-danger"} btn-sm" data-action="court-history-toggle" data-history-id="${escapeHtml(String(h.id))}" data-should-undo="${!h.undone}">
                          ${h.undone ? "Redo" : "Undo"}
                        </button>`
                     : h.undone ? `<span class="badge">Rückgängig</span>` : ""}
@@ -3880,37 +4497,45 @@ function renderRulesTab() {
       .map(([id, p]) => ({ id, ...p }))
       .filter((p) => p.removed);
 
-    const playerManageRows = allPlayers.map((p) => `
+    const playerManageRows = allPlayers.map((p) => {
+      const canManageStatus = canManagePlayerStatus(p.id);
+      const canRemove = canRemovePlayer(p.id);
+      return `
       <div class="card" style="padding:11px;background:var(--bg-soft);">
         <div class="row-between">
           <div>
             <strong>${escapeHtml(p.name)}</strong> ${p.id === state.room.meta.hostPlayerId ? `<span class="badge badge-gold">Host</span>` : ""} ${p.isAdmin ? `<span class="badge badge-gold">Admin</span>` : ""}
             <div class="text-xs dim">${p.paused ? "Pausiert" : "Aktiv"}${p.isNonAlcoholic ? " · Alkoholfrei" : ""}${p.yellowCard ? " · 🟡 Gelb" : ""}</div>
           </div>
-          ${p.id !== state.playerId
-            ? `<button type="button" class="btn btn-sm ${state.actingPlayerId === p.id ? "btn-gold" : "btn-secondary"}" data-action="switch-player" data-player-id="${p.id}">
-                 ${state.actingPlayerId === p.id ? "Aktiv" : "Als spielen"}
-               </button>`
-            : `<span class="text-xs dim">Du</span>`}
+          ${p.id === state.playerId
+            ? `<span class="text-xs dim">Du</span>`
+            : (state.isPinHost || p.id !== state.room.meta.hostPlayerId)
+              ? `<button type="button" class="btn btn-sm ${state.actingPlayerId === p.id ? "btn-gold" : "btn-secondary"}" data-action="switch-player" data-player-id="${escapeHtml(String(p.id))}">
+                   ${state.actingPlayerId === p.id ? "Aktiv" : "Als spielen"}
+                 </button>`
+              : ""}
         </div>
         <div class="row-wrap mt-2">
-          <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(p.id)}">Bereinigen</button>
+          <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(String(p.id))}">Bereinigen</button>
           ${state.isPinHost && p.id !== state.playerId
-            ? `<button type="button" class="btn btn-sm ${p.isAdmin ? "btn-danger" : "btn-gold"}" data-action="toggle-player-admin" data-player-id="${escapeHtml(p.id)}" data-grant="${p.isAdmin ? "0" : "1"}">${p.isAdmin ? "Admin nehmen" : "Admin geben"}</button>`
+            ? `<button type="button" class="btn btn-sm ${p.isAdmin ? "btn-danger" : "btn-gold"}" data-action="toggle-player-admin" data-player-id="${escapeHtml(String(p.id))}" data-grant="${p.isAdmin ? "0" : "1"}">${p.isAdmin ? "Admin nehmen" : "Admin geben"}</button>`
             : ""}
           ${settings.dresscodeEnabled ? `
-            <button type="button" class="btn btn-sm ${p.dresscodeBonus ? "btn-primary" : "btn-secondary"}" data-action="toggle-dresscode" data-player-id="${p.id}">
+            <button type="button" class="btn btn-sm ${p.dresscodeBonus ? "btn-primary" : "btn-secondary"}" data-action="toggle-dresscode" data-player-id="${escapeHtml(String(p.id))}">
               Dresscode ${p.dresscodeBonus ? "✓ (−1)" : "−1"}
             </button>` : ""}
-          ${p.id !== state.room.meta.hostPlayerId ? `
-            <button type="button" class="btn btn-sm btn-secondary" data-action="toggle-pause" data-player-id="${p.id}">
+          ${canManageStatus ? `
+            <button type="button" class="btn btn-sm btn-secondary" data-action="toggle-pause" data-player-id="${escapeHtml(String(p.id))}">
               ${p.paused ? "Reaktivieren" : "Pausieren"}
             </button>
-            <button type="button" class="btn btn-sm btn-danger" data-action="remove-player" data-player-id="${p.id}">Entfernen</button>
+          ` : ""}
+          ${canRemove ? `
+            <button type="button" class="btn btn-sm btn-danger" data-action="remove-player" data-player-id="${escapeHtml(String(p.id))}">Entfernen</button>
           ` : ""}
         </div>
       </div>
-    `).join("");
+      `;
+    }).join("");
 
     adminHtml = `
       <div class="card card-gold">
@@ -3986,8 +4611,8 @@ function renderRulesTab() {
                   </div>
                 </div>
                 <div class="row-wrap mt-2">
-                  <button type="button" class="btn btn-sm btn-primary" data-action="restore-player" data-player-id="${escapeHtml(p.id)}">Zurückholen</button>
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(p.id)}">Bereinigen</button>
+                  <button type="button" class="btn btn-sm btn-primary" data-action="restore-player" data-player-id="${escapeHtml(String(p.id))}">Zurückholen</button>
+                  <button type="button" class="btn btn-sm btn-secondary" data-action="open-player-cleanup" data-player-id="${escapeHtml(String(p.id))}">Bereinigen</button>
                 </div>
               </div>
             `).join("")}
@@ -4028,17 +4653,20 @@ function renderRulesTab() {
 ========================================================= */
 function runMapLocate({ silent = false } = {}) {
   if (state.isLocatingMap) return;
+  const generation = getLeafletSessionGeneration();
   markAutoLocateAttempted();
   state.isLocatingMap = true;
   if (!silent && state.tab === "route" && state.room) renderRouteTab();
   locateUserOnMap(
     () => {
+      if (generation !== getLeafletSessionGeneration()) return;
       state.isLocatingMap = false;
       state.mapSearchResults = [];
       if (state.tab === "route" && state.room) renderRouteTab();
       if (!silent) showToast("Standort gefunden", "success");
     },
     (err) => {
+      if (generation !== getLeafletSessionGeneration()) return;
       state.isLocatingMap = false;
       if (state.tab === "route" && state.room) renderRouteTab();
       if (!silent) showToast(err, "error");
@@ -4065,9 +4693,18 @@ function bindEvents() {
   $("#btn-gen-code").addEventListener("click", () => {
     $("#create-code").value = generateRoomCode();
   });
-  $("#form-create").addEventListener("submit", handleCreateRoom);
-  $("#form-join").addEventListener("submit", handleJoinRoom);
-  $("#form-host-pin").addEventListener("submit", handleHostPinLogin);
+  $("#form-create").addEventListener("submit", (event) => {
+    const btn = event.submitter || $("#form-create button[type='submit']");
+    void runSafeAction(btn, () => handleCreateRoom(event), "Raum konnte nicht erstellt werden.");
+  });
+  $("#form-join").addEventListener("submit", (event) => {
+    const btn = event.submitter || $("#form-join button[type='submit']");
+    void runSafeAction(btn, () => handleJoinRoom(event), "Beitritt fehlgeschlagen.");
+  });
+  $("#form-host-pin").addEventListener("submit", (event) => {
+    const btn = event.submitter || $("#form-host-pin button[type='submit']");
+    void runSafeAction(btn, () => handleHostPinLogin(event), "Anmeldung fehlgeschlagen.");
+  });
 
   $("#btn-room-info").addEventListener("click", openRoomInfoModal);
   $("#btn-drink-info").addEventListener("click", () => openDrinkInfoModal(null));
@@ -4087,6 +4724,7 @@ function bindEvents() {
   });
 
   document.addEventListener("click", async (e) => {
+    if (!(e.target instanceof Element)) return;
     const el = e.target.closest("[data-action]");
     if (!el) return;
     const action = el.dataset.action;
@@ -4140,7 +4778,8 @@ function bindEvents() {
         }
         const activeCase = state.room?.court?.activeCase || null;
         const isOpenCase = Boolean(activeCase && activeCase.caseId && ["pending", "spinning"].includes(activeCase.status));
-        if (!isOpenCase) {
+        const restoreDismissed = Boolean(activeCase?.caseId && state.dismissedCaseId === activeCase.caseId);
+        if (!isOpenCase && !restoreDismissed) {
           state.courtOpenManual = false;
           openReportViolationModal(getCourtModalDependencies());
           return;
@@ -4181,11 +4820,10 @@ function bindEvents() {
     if (action === "handover-role") {
       const roleLabel = el.dataset.roleLabel || "Daumen-Master";
       const roleUid = el.dataset.roleUid;
-      const rolePath = el.dataset.rolePath;
       const holderId = el.dataset.holderId || "";
       const currentHolder = state.room?.players?.[holderId];
       const holderInactive = !currentHolder || currentHolder.removed || currentHolder.paused;
-      if (roleUid && !state.isHost && effectivePlayerId() !== holderId && !holderInactive) {
+      if (!state.isHost && (!holderId || (effectivePlayerId() !== holderId && !holderInactive))) {
         return showToast("Nur der aktuelle Rollenhalter oder Host darf übergeben.", "error");
       }
       const availablePlayers = Object.fromEntries(
@@ -4199,21 +4837,40 @@ function bindEvents() {
         itemLabel: roleLabel,
         onConfirmed: async (target) => {
           try {
+            if (!state.room?.players?.[target.id] ||
+                state.room.players[target.id].removed ||
+                state.room.players[target.id].paused) {
+              throw new Error("Der ausgewählte Spieler ist nicht mehr aktiv.");
+            }
+            let latestHolderId = holderId;
+            if (roleUid) {
+              const roleSnap = await fb.get(roomRef("fifo/active"));
+              const currentRule = (Array.isArray(roleSnap.val()) ? roleSnap.val() : [])
+                .find((item) => item.uid === roleUid);
+              if (!currentRule) throw new Error("Die aktive Regel für die Rollenübergabe wurde nicht gefunden.");
+              latestHolderId = currentRule.thumbMasterId || "";
+            }
+            const latestHolder = state.room?.players?.[latestHolderId];
+            const latestHolderInactive = !latestHolder || latestHolder.removed || latestHolder.paused;
+            if (!state.isHost && effectivePlayerId() !== latestHolderId && !latestHolderInactive) {
+              throw new Error("Nur der aktuelle Rollenhalter oder Host darf übergeben.");
+            }
             if (roleUid) {
               let found = false;
               const tx = await fb.runTransaction(roomRef("fifo/active"), (current) => {
                 const list = Array.isArray(current) ? current.map((item) => ({ ...item })) : [];
                 const rule = list.find((item) => item.uid === roleUid);
                 if (!rule) return;
+                const holder = state.room?.players?.[rule.thumbMasterId];
+                if (!state.isHost && effectivePlayerId() !== rule.thumbMasterId &&
+                    holder && !holder.removed && !holder.paused) return;
                 found = true;
                 rule.thumbMasterId = target.id;
                 return list;
               });
               if (!tx.committed || !found) throw new Error("Die aktive Regel für die Rollenübergabe wurde nicht gefunden.");
-            } else if (rolePath) {
-              await fb.update(roomRef(rolePath), target.id);
             } else {
-              throw new Error("Für diese Rollenübergabe fehlt ein Zielpfad.");
+              throw new Error("Für diese Rollenübergabe fehlt eine aktive Regel.");
             }
             await addFeed("rule", `${roleLabel} an ${target.name} übergeben.`);
             showToast(`${roleLabel} an ${target.name} übergeben`, "success");
@@ -4303,16 +4960,35 @@ function bindEvents() {
         danger: true
       });
       if (!confirmed) return;
-      await fb.set(roomRef("court/activeCase"), null);
-      state.courtOpenManual = false;
-      await addFeed("court", "Host hat den offenen Gerichts-Fall abgebrochen.", true);
+      if (!state.isHost) return showToast("Admin-Rechte fehlen.", "error");
+      const caseId = state.room?.court?.activeCase?.caseId;
+      await runSafeAction(el, async () => {
+        const cleared = await clearActiveCourtCase(caseId);
+        if (!cleared) {
+          showToast("Der Gerichts-Fall wurde inzwischen geändert.", "error");
+          return false;
+        }
+        state.courtOpenManual = false;
+        await addFeed("court", "Host hat den offenen Gerichts-Fall abgebrochen.", true);
+      }, "Gerichts-Fall konnte nicht abgebrochen werden.");
+      return;
+    }
+    if (action === "court-retry-finalize") {
+      if (!state.room?.court?.activeCase?.spinId) return;
+      wheelFinalizeErrorSpinId = null;
+      activeSpinTimerId = null;
+      state.renderedCourtKey = null;
+      syncCourtOverlay();
       return;
     }
     if (action === "court-close-resolved") {
       state.courtOpenManual = false;
       const cid = state.room?.court?.activeCase?.caseId;
       if (cid) state.dismissedCaseId = cid;
-      if (state.isHost) await fb.set(roomRef("court/activeCase"), null);
+      if (state.isHost && cid) {
+        const cleared = await clearActiveCourtCase(cid);
+        if (!cleared) showToast("Der Gerichts-Fall wurde inzwischen geändert.", "error");
+      }
       hideCourtOverlay();
       return;
     }
@@ -4337,7 +5013,7 @@ function bindEvents() {
       try { localStorage.setItem(LS_MAP_MODE, state.mapMode); } catch {}
       state.pinMode = null;
       renderRouteTab();
-      const hasAnyPin = getSortedHoles(state.room).some((h) => typeof h.lat === "number" && typeof h.lng === "number");
+      const hasAnyPin = getSortedHoles(state.room).some((h) => Number.isFinite(h.lat) && Number.isFinite(h.lng));
       if (state.mapMode === "street" && !hasAnyPin && !getLastKnownLocation() && !hasAttemptedAutoLocate()) {
         runMapLocate({ silent: true });
       }
@@ -4345,6 +5021,7 @@ function bindEvents() {
     }
     if (action === "select-map-hole") {
       const hid = el.dataset.holeId;
+      state.collapsedHoleIds.delete(hid);
       state.expandedHoleId = hid;
       renderRouteTab();
       document.getElementById(`hole-card-${hid}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -4395,15 +5072,25 @@ function bindEvents() {
     // Löcher & Score-Eingabe
     if (action === "open-add-hole") return openAddHoleModal(false);
     if (action === "open-add-extra") return openAddHoleModal(true);
-    if (action === "add-test-holes") return addTestHoles();
+    if (action === "add-test-holes") {
+      return runSafeAction(el, () => addTestHoles(), "Test-Löcher konnten nicht angelegt werden.");
+    }
     if (action === "delete-hole") return deleteHole(el.dataset.holeId);
     if (action === "toggle-hole") {
       const hid = el.dataset.holeId;
-      state.expandedHoleId = state.expandedHoleId === hid ? null : hid;
+      if (state.expandedHoleId === hid) {
+        state.expandedHoleId = null;
+        state.collapsedHoleIds.add(hid);
+      } else {
+        state.collapsedHoleIds.delete(hid);
+        state.expandedHoleId = hid;
+      }
       renderRouteTab();
       return;
     }
-    if (action === "check-in") return checkInHole(el.dataset.holeId);
+    if (action === "check-in") {
+      return runSafeAction(el, () => checkInHole(el.dataset.holeId), "Check-in fehlgeschlagen.");
+    }
     if (action === "goto-rules") {
       state.tab = "rules";
       renderAll();
@@ -4432,8 +5119,9 @@ function bindEvents() {
       const hid = el.dataset.holeId;
       const skipped = el.dataset.skipped === "1";
       const sips = Number(el.dataset.sips) || 0;
-      closeModal();
-      return lockScore(hid, { actualSips: sips, skipped });
+      const saved = await lockScore(hid, { actualSips: sips, skipped });
+      if (saved) closeModal();
+      return;
     }
 
     if (action === "force-eval-hole") return evaluateHoleIfReady(el.dataset.holeId, true);
@@ -4450,7 +5138,11 @@ function bindEvents() {
       if (!el.dataset.holeId && !state.isHost) {
         return showToast("Nur der Host darf hier ziehen.", "error");
       }
-      return activateFifoRule({ manualRuleId: null, holeId: el.dataset.holeId || null });
+      return runSafeAction(
+        el,
+        () => activateFifoRule({ manualRuleId: null, holeId: el.dataset.holeId || null }),
+        "FIFO-Regel konnte nicht gezogen werden."
+      );
     }
     if (action === "skip-fifo-step") {
       if (!state.isHost && effectivePlayerId() !== getLatestRuleChooserId()) {
@@ -4509,13 +5201,23 @@ function bindEvents() {
         cancelText: "Abbrechen"
       });
       if (!ok) return;
-      await fb.update(roomRef(`players/${pid}`), { removed: false, paused: false });
-      await addFeed("admin", `${p.name} wurde vom Host zurückgeholt.`, true, { playerId: pid });
-      showToast(`${p.name} ist wieder dabei`, "success");
+      if (!state.isHost) {
+        showToast("Admin-Rechte fehlen.", "error");
+        return;
+      }
+      await runSafeAction(el, async () => {
+        await fb.update(roomRef(`players/${pid}`), { removed: false, paused: false });
+        await addFeed("admin", `${p.name} wurde vom Host zurückgeholt.`, true, { playerId: pid });
+        showToast(`${p.name} ist wieder dabei`, "success");
+      }, "Spieler konnte nicht zurückgeholt werden.");
       return;
     }
     if (action === "switch-player" && state.isHost) {
       const targetId = el.dataset.playerId;
+      if (!state.isPinHost && targetId === state.room?.meta?.hostPlayerId) {
+        return showToast("Co-Admins dürfen nicht zum Haupt-Host wechseln.", "error");
+      }
+      if (!state.room?.players?.[targetId] || state.room.players[targetId].removed) return;
       state.actingPlayerId = state.actingPlayerId === targetId ? null : targetId;
       renderAll();
       if (state.actingPlayerId) {
@@ -4537,16 +5239,22 @@ function bindEvents() {
     if (action === "toggle-pause" && state.isHost) {
       const pid = el.dataset.playerId;
       const p = state.room.players?.[pid];
-      if (!p) return;
+      if (!p || !canManagePlayerStatus(pid)) {
+        return showToast("Co-Admins dürfen Haupt-Host oder Admins nicht pausieren.", "error");
+      }
       const next = !p.paused;
-      await fb.update(roomRef(`players/${pid}`), { paused: next });
-      await addFeed("admin", `${p.name} wurde ${next ? "pausiert" : "reaktiviert"}.`, true);
+      await runSafeAction(el, async () => {
+        await fb.update(roomRef(`players/${pid}`), { paused: next });
+        await addFeed("admin", `${p.name} wurde ${next ? "pausiert" : "reaktiviert"}.`, true);
+      }, "Spielerstatus konnte nicht geändert werden.");
       return;
     }
     if (action === "remove-player" && state.isHost) {
       const pid = el.dataset.playerId;
       const p = state.room.players?.[pid];
-      if (!p) return;
+      if (!p || !canRemovePlayer(pid)) {
+        return showToast("Dieser Spieler darf nicht durch dich entfernt werden.", "error");
+      }
       const confirmed = await confirmAction({
         title: `${p.name} entfernen?`,
         message: `„${p.name}“ wird aus der aktiven Turnier-Wertung entfernt.`,
@@ -4555,18 +5263,38 @@ function bindEvents() {
         danger: true
       });
       if (!confirmed) return;
-      if (state.actingPlayerId === pid) state.actingPlayerId = null;
-      await fb.update(roomRef(`players/${pid}`), { removed: true, paused: true, isAdmin: false });
-      await addFeed("admin", `${p.name} wurde vom Host entfernt.`, true);
+      if (!state.isHost || !canRemovePlayer(pid)) {
+        showToast("Admin-Rechte oder Berechtigung fehlen.", "error");
+        return;
+      }
+      await runSafeAction(el, async () => {
+        await fb.update(roomRef(`players/${pid}`), { removed: true, paused: true, isAdmin: false });
+        if (state.actingPlayerId === pid) state.actingPlayerId = null;
+        await addFeed("admin", `${p.name} wurde vom Host entfernt.`, true);
+      }, "Spieler konnte nicht entfernt werden.");
       return;
     }
   });
 
   document.addEventListener("change", async (e) => {
-    if (!state.isHost) return;
+    if (!(e.target instanceof Element)) return;
     const t = e.target;
+    if (!state.isHost) {
+      if (t.dataset.setting === "fifoMaxRules") {
+        t.value = String(state.room?.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules);
+      } else if (t.dataset.setting === "petzMode") {
+        t.value = state.room?.settings?.petzMode ?? DEFAULT_SETTINGS.petzMode;
+      } else if (t.dataset.settingToggle) {
+        const key = t.dataset.settingToggle;
+        t.checked = Boolean(state.room?.settings?.[key] ?? DEFAULT_SETTINGS[key]);
+      } else if (t.id === "toggle-route-lock") {
+        t.checked = Boolean(state.room?.meta?.routeLocked);
+      }
+      return;
+    }
     if (t.dataset.setting === "fifoMaxRules") {
       const newLimit = Number(t.value);
+      const oldLimit = Number(state.room?.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules);
       const currentActive = getActiveFifoList();
       if (currentActive.length > newLimit) {
         const dropCount = currentActive.length - newLimit;
@@ -4578,39 +5306,77 @@ function bindEvents() {
           danger: true
         });
         if (!confirmed) {
-          t.value = String(getSettings().fifoMaxRules);
+          t.value = String(oldLimit);
+          return;
+        }
+        if (!state.isHost) {
+          t.value = String(oldLimit);
+          showToast("Admin-Rechte fehlen.", "error");
           return;
         }
         const trimmed = newLimit === 0 ? [] : currentActive.slice(-newLimit);
-        await fb.update(roomRef(), {
-          "settings/fifoMaxRules": newLimit,
-          "fifo/active": trimmed
-        });
-        await addFeed("admin", `FIFO-Regel-Limit auf ${newLimit} gesenkt (${dropCount} älteste entfernt).`, true);
+        const saved = await runSafeAction(t, async () => {
+          await fb.update(roomRef(), {
+            "settings/fifoMaxRules": newLimit,
+            "fifo/active": trimmed
+          });
+          await addFeed("admin", `FIFO-Regel-Limit auf ${newLimit} gesenkt (${dropCount} älteste entfernt).`, true);
+        }, "FIFO-Einstellung konnte nicht gespeichert werden.");
+        if (!saved) t.value = String(oldLimit);
         return;
       }
-      await fb.update(roomRef("settings"), { fifoMaxRules: newLimit });
-      await addFeed("admin", `FIFO-Regel-Limit geändert auf: ${newLimit}.`, true);
+      const saved = await runSafeAction(t, async () => {
+        await fb.update(roomRef("settings"), { fifoMaxRules: newLimit });
+        await addFeed("admin", `FIFO-Regel-Limit geändert auf: ${newLimit}.`, true);
+      }, "FIFO-Einstellung konnte nicht gespeichert werden.");
+      if (!saved) t.value = String(oldLimit);
       return;
     }
     if (t.dataset.setting === "petzMode") {
-      await fb.update(roomRef("settings"), { petzMode: t.value });
-      await addFeed("admin", `Petz-Modus geändert auf: ${t.value}.`, true);
+      const oldValue = state.room?.settings?.petzMode ?? DEFAULT_SETTINGS.petzMode;
+      if (!state.isHost) {
+        t.value = oldValue;
+        return showToast("Admin-Rechte fehlen.", "error");
+      }
+      const newValue = t.value;
+      const saved = await runSafeAction(t, async () => {
+        await fb.update(roomRef("settings"), { petzMode: newValue });
+        await addFeed("admin", `Petz-Modus geändert auf: ${newValue}.`, true);
+      }, "Petz-Einstellung konnte nicht gespeichert werden.");
+      if (!saved) t.value = oldValue;
       return;
     }
     if (t.dataset.settingToggle) {
       const key = t.dataset.settingToggle;
-      await fb.update(roomRef("settings"), { [key]: Boolean(t.checked) });
-      await addFeed("admin", `Einstellung ${key}: ${t.checked ? "an" : "aus"}.`, true);
+      const oldValue = Boolean(state.room?.settings?.[key] ?? DEFAULT_SETTINGS[key]);
+      if (!state.isHost) {
+        t.checked = oldValue;
+        return showToast("Admin-Rechte fehlen.", "error");
+      }
+      const newValue = Boolean(t.checked);
+      const saved = await runSafeAction(t, async () => {
+        await fb.update(roomRef("settings"), { [key]: newValue });
+        await addFeed("admin", `Einstellung ${key}: ${newValue ? "an" : "aus"}.`, true);
+      }, "Einstellung konnte nicht gespeichert werden.");
+      if (!saved) t.checked = oldValue;
       return;
     }
     if (t.id === "toggle-route-lock") {
-      await fb.update(roomRef("meta"), { routeLocked: Boolean(t.checked) });
-      if (t.checked) {
+      const oldValue = Boolean(state.room?.meta?.routeLocked);
+      if (!state.isHost) {
+        t.checked = oldValue;
+        return showToast("Admin-Rechte fehlen.", "error");
+      }
+      const newValue = Boolean(t.checked);
+      const saved = await runSafeAction(t, async () => {
+        await fb.update(roomRef("meta"), { routeLocked: newValue });
+        await addFeed("admin", `Route ${newValue ? "gesperrt" : "entsperrt"}.`, true);
+      }, "Routenstatus konnte nicht gespeichert werden.");
+      if (!saved) t.checked = oldValue;
+      if (saved && newValue) {
         state.pinMode = null;
         setLeafletPinningClass(false);
       }
-      await addFeed("admin", `Route ${t.checked ? "gesperrt" : "entsperrt"}.`, true);
     }
   });
 }
@@ -4641,21 +5407,46 @@ async function boot() {
   const params = new URLSearchParams(window.location.search);
   const urlRoom = normalizeRoomCode(params.get("room"));
   const urlPlayer = params.get("player");
+  const urlToken = params.get("token");
 
   if (urlRoom && urlPlayer) {
+    if (!/^[A-Za-z0-9_-]+$/.test(urlPlayer)) {
+      await redirectBackupLinkToRejoin(urlRoom, urlPlayer);
+      return;
+    }
     try {
       const pSnap = await fb.get(fb.ref(fb.db, `rooms/${urlRoom}/players/${urlPlayer}`));
-      if (pSnap.exists()) {
-        saveSession(urlRoom, urlPlayer);
+      const player = pSnap.val();
+      if (player?.removed) {
+        setAuthError("Dieses Spielerprofil wurde entfernt. Bitte den Host um Wiederherstellung bitten.");
+        return;
+      }
+      if (player && urlToken && player.backupToken && player.backupToken === urlToken) {
+        const metaSnap = await fb.get(fb.ref(fb.db, `rooms/${urlRoom}/meta`));
+        const roomMeta = metaSnap.val();
+        if (!roomMeta) {
+          showToast("Der Raum wurde nicht gefunden.", "error");
+          return;
+        }
+        await fb.update(fb.ref(fb.db, `rooms/${urlRoom}/players/${urlPlayer}`), {
+          activeDeviceToken: getDeviceToken()
+        });
         state.playerId = urlPlayer;
-        state.isPinHost = isLocalHostFor(urlRoom);
+        state.isPinHost = false;
+        state.backupLinkSession = urlPlayer === roomMeta.hostPlayerId;
         syncHostStatus({ announce: false });
+        await subscribeRoom(urlRoom);
         window.history.replaceState({}, "", window.location.pathname);
-        subscribeRoom(urlRoom);
         showToast("Profil per Backup-Link wiederhergestellt", "success");
         return;
       }
-    } catch {}
+    } catch (error) {
+      console.error("Backup-Link konnte nicht geprüft werden:", error);
+      showToast("Backup-Link konnte nicht geprüft werden. Verbindung prüfen.", "error");
+      return;
+    }
+    await redirectBackupLinkToRejoin(urlRoom, urlPlayer);
+    return;
   }
 
   if (urlRoom) $("#join-code").value = urlRoom;
@@ -4663,17 +5454,27 @@ async function boot() {
   const session = readJson(LS_SESSION, null);
   if (session?.roomCode && session?.playerId) {
     state.playerId = session.playerId;
-    state.isPinHost = isLocalHostFor(session.roomCode);
+    state.isPinHost = false;
+    state.backupLinkSession = false;
     syncHostStatus({ announce: false });
-    subscribeRoom(session.roomCode);
+    try {
+      await subscribeRoom(session.roomCode);
+    } catch (error) {
+      console.error("Gespeicherte Sitzung konnte nicht geöffnet werden:", error);
+    }
     return;
   }
 
   const pending = loadPendingRejoin();
   if (!state.roomCode && pending) {
     state.joinMode = "existing";
+    $("#join-code").value = pending.code;
     renderRejoinJoinUI();
     watchPendingRejoin(pending);
+  } else if (!pendingRejoinStorageAvailable) {
+    state.joinMode = "existing";
+    renderRejoinJoinUI();
+    showToast("Wartestatus nicht verfügbar – Raumcode und Spieler erneut eingeben.", "error");
   }
 }
 

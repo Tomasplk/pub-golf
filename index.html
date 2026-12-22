@@ -2,7 +2,7 @@
 <html lang="de">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f241c" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -11,7 +11,7 @@
   <title>Pub Golf Turnier</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="./style.css?v=20261222e" />
+  <link rel="stylesheet" href="./style.css?v=20261222i" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -81,11 +81,13 @@
             <div id="rejoin-player-list" class="stack-sm"></div>
             <input id="rejoin-note" class="input" type="text" maxlength="40" placeholder="Optional: kurze Notiz (z. B. neues Handy)" />
             <button type="button" class="btn btn-gold btn-block" data-action="request-rejoin" disabled>Als Spieler anfragen</button>
+            <div id="rejoin-storage-hint" class="text-xs muted hidden"></div>
           </div>
 
           <div id="rejoin-waiting-panel" class="hidden rejoin-waiting-box">
             <div class="text-sm"><strong id="rejoin-waiting-text">Warte auf Admin-Freigabe…</strong></div>
             <div class="text-xs muted">Sobald ein Admin annimmt, bist du automatisch drin.</div>
+            <div id="rejoin-waiting-storage-hint" class="text-xs muted hidden"></div>
             <button type="button" class="btn btn-secondary btn-sm mt-2" data-action="cancel-rejoin">Anfrage abbrechen</button>
           </div>
         </form>
@@ -180,6 +182,10 @@
       </div>
     </header>
 
+    <div id="offline-banner" class="hidden" role="status" style="position:sticky;top:calc(var(--header-height) + env(safe-area-inset-top));z-index:59;padding:6px 12px;text-align:center;background:#6b4d13;color:#fff4cc;font-size:12px;border-bottom:1px solid rgba(255,255,255,.12);">
+      Keine Verbindung – Änderungen warten…
+    </div>
+
     <div id="rejoin-admin-banner" class="hidden"></div>
 
     <!-- Banner für aktiven Admin Spieler-Switch -->
@@ -208,7 +214,7 @@
       </button>
       <button type="button" class="nav-item" data-nav="scorecard">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 3h18v18H3z" rx="2" />
+          <path d="M3 3h18v18H3z" />
           <path d="M3 9h18" />
           <path d="M9 21V9" />
         </svg>
@@ -242,7 +248,7 @@
 
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="./config.js?v=20261222e"></script>
-  <script type="module" src="./app.js?v=20261222e"></script>
+  <script src="./config.js?v=20261222i"></script>
+  <script type="module" src="./app.js?v=20261222i"></script>
 </body>
 </html>

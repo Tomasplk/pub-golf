@@ -784,6 +784,10 @@ export function computePlayerScoreBreakdown(room, playerId) {
   const appliedHandicapIds = new Set(
     lockedScores.flatMap((entry) => entry.wheelHandicapHistoryIds || [])
   );
+  const pendingHandicapIds = new Set(
+    ["activeThisHole", "pendingNextHole", "pendingAfterNext"]
+      .flatMap((bucket) => player[bucket]?.wheelHandicapHistoryIds || [])
+  );
 
   const holeItems = [];
   let holePoints = 0;
@@ -826,8 +830,15 @@ export function computePlayerScoreBreakdown(room, playerId) {
         preloadApplied = 0;
         detail = `Skip (${formatScore(points)})`;
       } else {
-        const undoneAppliedHandicaps = (entry.wheelHandicapHistoryIds || [])
+        const historyIds = entry.wheelHandicapHistoryIds || [];
+        const undoneAppliedHandicaps = historyIds
           .filter((id) => !historyById.has(id) || historyById.get(id).undone).length;
+        const discardedHandicaps = historyIds.filter((id) =>
+          historyById.has(id) &&
+          !historyById.get(id).undone &&
+          !appliedHandicapIds.has(id) &&
+          !pendingHandicapIds.has(id)
+        ).length;
         if (undoneAppliedHandicaps > 0) {
           preloadApplied = Math.max(0, preloadApplied - undoneAppliedHandicaps);
           points = calcHoleDrinkScore({
@@ -839,7 +850,9 @@ export function computePlayerScoreBreakdown(room, playerId) {
             hasGegenwind: Boolean(entry.hasGegenwind)
           });
         }
-        const hcpSuffix = preloadApplied > 0 ? ` · inkl. +${preloadApplied} ⛳ Hcp` : "";
+        const hcpSuffix = discardedHandicaps > 0
+          ? ` · +${discardedHandicaps} Hcp verfallen`
+          : preloadApplied > 0 ? ` · inkl. +${preloadApplied} ⛳ Hcp` : "";
         detail = `${entry.actualSips != null ? `${entry.actualSips} Schluck → ` : ""}${formatScore(points)}${hcpSuffix}`;
       }
     } else if (entry.skipped) {
@@ -902,7 +915,13 @@ export function computePlayerScoreBreakdown(room, playerId) {
         points: 0,
         originalPoints: handicap,
         undone,
-        status: undone ? "undone" : appliedHandicapIds.has(entry.id) ? "in-hole-score" : "pending",
+        status: undone
+          ? "undone"
+          : appliedHandicapIds.has(entry.id)
+            ? "in-hole-score"
+            : !pendingHandicapIds.has(entry.id)
+              ? "discarded"
+              : "pending",
         ts: entry.ts || 0
       });
     }
@@ -995,7 +1014,7 @@ export function computeStandings(room) {
       continue;
     }
     activeIdx += 1;
-    const key = `${r.totalScore}|${r.crowns || 0}|${r.penaltiesTotal || 0}|${r.courtCount || 0}`;
+    const key = `${r.totalScore}|${r.crowns || 0}|${r.penaltiesTotal || 0}|${r.courtCount || 0}|${r.holeInOnes || 0}`;
     if (key !== lastKey) {
       currentRank = activeIdx;
       lastKey = key;

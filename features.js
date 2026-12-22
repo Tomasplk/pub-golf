@@ -17,11 +17,11 @@ import {
   getCurrentRuleHoleId,
   countPlayerRuleViolationsAtHole,
   escapeHtml
-} from "./data.js?v=20261222e";
+} from "./data.js?v=20261222i";
 
 let activeConfirmResolve = null;
 
-function closeConfirmOverlay(result = false) {
+export function closeConfirmOverlay(result = false) {
   const el = document.getElementById("confirm-overlay");
   if (el) el.remove();
   document.removeEventListener("keydown", onConfirmKeydown);
@@ -121,7 +121,7 @@ export function openPlayerPickerModal({
       <div class="text-xs dim">${escapeHtml(subtitle)}</div>
       <div id="player-pick-list" class="player-pick-list">
         ${candidates.map((player) => `
-          <button type="button" class="player-pick-btn" data-pick-player-id="${escapeHtml(player.id)}">
+          <button type="button" class="player-pick-btn" data-pick-player-id="${escapeHtml(String(player.id))}">
             <span style="display:flex;align-items:center;gap:10px;">
               <span class="player-pick-avatar">${escapeHtml(getPlayerInitials(player.name))}</span>
               <span><strong>${escapeHtml(player.name)}</strong></span>
@@ -183,6 +183,7 @@ function getWheelViolationOptions(state) {
       const ruleId = rule.ruleId || rule.id;
       const definition = FIFO_RULES.find((item) => item.id === ruleId) || rule;
       if (!definition?.title) return null;
+      // fifo: and preset: are separate rule namespaces; only identical keys share the per-hole limit.
       const key = `fifo:${definition.id || ruleId}`;
       if (seenKeys.has(key)) return null;
       seenKeys.add(key);
@@ -229,17 +230,18 @@ export function openReportViolationModal({
   }
 
   const players = getRoomPlayersArray().filter((player) => !player.removed && !player.paused);
+  const directOnly = state.room?.settings?.petzMode === "direct_only";
   if (!players.length) {
     openModal({
-      title: "Verstoß melden (Glücksrad)",
+      title: directOnly ? "Verstoß melden (Direkt-Entscheidung)" : "Verstoß melden (Glücksrad)",
       bodyHtml: `<div class="empty-state">Aktuell keine aktiven Spieler verfügbar.</div>`,
       footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Schließen</button>`
     });
     return;
   }
 
-  const holeId = getCurrentRuleHoleId(state.room);
-  const currentHole = state.room?.holes?.[holeId];
+  const initialHoleId = getCurrentRuleHoleId(state.room);
+  const currentHole = state.room?.holes?.[initialHoleId];
   const holeLabel = currentHole
     ? `Loch ${currentHole.number ?? currentHole.order}: ${currentHole.name}`
     : "Vor Turnierstart";
@@ -251,22 +253,22 @@ export function openReportViolationModal({
     .join("");
 
   const activeGroup = activeItems.length
-    ? `<optgroup label="Aktive Zusatzregeln (Glücksrad)">
+    ? `    <optgroup label="Aktive Zusatzregeln (${directOnly ? "Direkt-Entscheidung" : "Glücksrad"})">
          ${activeItems.map((item) => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`).join("")}
        </optgroup>`
     : "";
   const presetGroup = `
-    <optgroup label="Allgemeine Verstöße (Glücksrad)">
+    <optgroup label="Allgemeine Verstöße (${directOnly ? "Direkt-Entscheidung" : "Glücksrad"})">
       ${presetItems.map((item) => `<option value="${escapeHtml(item.value)}">${escapeHtml(item.label)}</option>`).join("")}
     </optgroup>
   `;
 
   openModal({
-    title: "Verstoß melden (Glücksrad)",
+    title: directOnly ? "Verstoß melden (Direkt-Entscheidung)" : "Verstoß melden (Glücksrad)",
     bodyHtml: `
       <div class="text-xs dim" style="margin-bottom:10px;">
-        Hier stehen nur Verstöße für das Glücksrad (Limit: <strong>max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel &amp; Loch</strong>).
-        Bei aktiver Gelber Karte gibt es statt Rad direkt +2 Punkte.
+        Hier stehen nur Verstöße für ${directOnly ? "die Direkt-Entscheidung des Hosts" : "das Glücksrad"} (Limit: <strong>max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel &amp; Loch</strong>).
+        Bei aktiver Gelber Karte gibt es statt ${directOnly ? "Gericht" : "Rad"} direkt +2 Punkte.
         Fix-Strafen liegen im separaten Admin-Menü.
       </div>
       <label class="field-label" for="report-player">Wen hat's erwischt?</label>
@@ -284,7 +286,7 @@ export function openReportViolationModal({
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
-      <button type="button" id="report-submit-btn" class="btn btn-danger-solid">Alarm auslösen</button>
+      <button type="button" id="report-submit-btn" class="btn btn-danger-solid">${directOnly ? "Meldung senden" : "Alarm auslösen"}</button>
     `
   });
 
@@ -295,6 +297,7 @@ export function openReportViolationModal({
   const limitBox = document.getElementById("report-limit-box");
   const submitBtn = document.getElementById("report-submit-btn");
   const getSelectionState = () => {
+    const holeId = getCurrentRuleHoleId(state.room);
     const target = players.find((player) => player.id === playerEl?.value) || null;
     const picked = allItems.find((item) => item.value === reasonEl?.value) || null;
     const note = noteEl?.value?.trim() || "";
@@ -307,7 +310,7 @@ export function openReportViolationModal({
     const limitReached = Boolean(effectiveRuleKey && count >= MAX_VIOLATIONS_PER_RULE_PER_HOLE);
     const missingNote = Boolean(picked?.requiresNote && !note);
     const yellowActive = target ? hasActiveYellowCard(target.id) : false;
-    return { target, picked, note, effectiveRuleKey, count, limitReached, missingNote, yellowActive };
+    return { target, picked, note, effectiveRuleKey, count, limitReached, missingNote, yellowActive, holeId };
   };
 
   const syncReportState = () => {
@@ -322,14 +325,14 @@ export function openReportViolationModal({
         limitBox.textContent = "Bitte gib eine kurze Beschreibung für den sonstigen Verstoß ein.";
       } else if (sel.yellowActive) {
         limitBox.classList.add("is-yellow");
-        limitBox.innerHTML = `<strong>🟡 Gelbe Karte aktiv</strong> → direkt +2 Punkte statt Rad · ${escapeHtml(holeLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
+        limitBox.innerHTML = `<strong>🟡 Gelbe Karte aktiv</strong> → direkt +2 Punkte statt ${directOnly ? "Direkt-Entscheidung" : "Rad"} · ${escapeHtml(holeLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
       } else {
         limitBox.textContent = `${holeLabel} · Verstöße für diese Regel: ${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE}`;
       }
     }
     if (submitBtn) {
       submitBtn.disabled = !sel.target || !sel.picked || sel.limitReached || sel.missingNote;
-      submitBtn.textContent = sel.yellowActive ? "+2 einloggen" : "Alarm auslösen";
+      submitBtn.textContent = sel.yellowActive ? "+2 einloggen" : directOnly ? "Meldung senden" : "Alarm auslösen";
     }
   };
 
@@ -344,46 +347,54 @@ export function openReportViolationModal({
 
     const label = sel.picked.requiresNote ? sel.note : sel.picked.label;
     const confirmed = await confirmAction({
-      title: sel.yellowActive ? "Gelbe Karte aktiv" : "Gerichts-Alarm starten?",
+      title: sel.yellowActive ? "Gelbe Karte aktiv" : directOnly ? "Verstoß melden?" : "Gerichts-Alarm starten?",
       message: sel.yellowActive
-        ? `${sel.target.name} hat eine Gelbe Karte — statt Glücksrad gibt es sofort +2 Punkte für „${label}“. Einloggen?`
-        : `Willst du „${label}“ gegen ${sel.target.name} melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch) und das Glücksrad auslösen?`,
-      confirmText: sel.yellowActive ? "+2 einloggen" : "Alarm auslösen",
+        ? `${sel.target.name} hat eine Gelbe Karte — statt ${directOnly ? "Direkt-Entscheidung" : "Glücksrad"} gibt es sofort +2 Punkte für „${label}“. Einloggen?`
+        : directOnly
+          ? `„${label}“ gegen ${sel.target.name} an den Host zur Entscheidung melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch)?`
+          : `Willst du „${label}“ gegen ${sel.target.name} melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch) und das Glücksrad auslösen?`,
+      confirmText: sel.yellowActive ? "+2 einloggen" : directOnly ? "Meldung senden" : "Alarm auslösen",
       cancelText: "Abbrechen",
       danger: true
     });
     if (!confirmed) return;
 
-    const latestCount = countPlayerRuleViolationsAtHole(state.room, sel.target.id, sel.effectiveRuleKey, holeId);
+    const submitHoleId = getCurrentRuleHoleId(state.room);
+    const latestCount = countPlayerRuleViolationsAtHole(state.room, sel.target.id, sel.effectiveRuleKey, submitHoleId);
     if (sel.effectiveRuleKey && latestCount >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
       syncReportState();
       return;
     }
 
-    closeModal();
-    if (sel.yellowActive) {
-      await bookCourtHistoryEntry({
-        playerId: sel.target.id,
-        playerName: sel.target.name,
-        reason: `${label} (Gelbe Karte)`,
-        kind: "yellow_card_hit",
-        points: 2,
-        handicap: 0,
-        clearsYellowCard: true,
-        ruleKey: sel.effectiveRuleKey,
-        holeId
-      });
-      return;
+    submitBtn.disabled = true;
+    try {
+      const saved = sel.yellowActive
+        ? await bookCourtHistoryEntry({
+            playerId: sel.target.id,
+            playerName: sel.target.name,
+            reason: `${label} (Gelbe Karte)`,
+            kind: "yellow_card_hit",
+            points: 2,
+            handicap: 0,
+            clearsYellowCard: true,
+            ruleKey: sel.effectiveRuleKey,
+            holeId: submitHoleId
+          })
+        : await triggerWheelCourtCase({
+            targetId: sel.target.id,
+            targetName: sel.target.name,
+            reason: label,
+            kind: "wheel",
+            ruleKey: sel.effectiveRuleKey,
+            holeId: submitHoleId
+          });
+      if (saved) closeModal();
+      else submitBtn.disabled = false;
+    } catch (error) {
+      console.error("Verstoß konnte nicht gespeichert werden:", error);
+      showToast("Verstoß konnte nicht gespeichert werden. Bitte erneut versuchen.", "error");
+      submitBtn.disabled = false;
     }
-
-    await triggerWheelCourtCase({
-      targetId: sel.target.id,
-      targetName: sel.target.name,
-      reason: label,
-      kind: "wheel",
-      ruleKey: sel.effectiveRuleKey,
-      holeId
-    });
   });
 }
 
@@ -404,12 +415,20 @@ export function openFixedPenaltyModal({
   }
 
   const players = getRoomPlayersArray().filter((player) => !player.removed);
-  const holeId = state?.room ? getCurrentRuleHoleId(state.room) : "pre_game";
+  const directOnly = state?.room?.settings?.petzMode === "direct_only";
+  if (!players.length) {
+    openModal({
+      title: directOnly ? "Fix-Strafe buchen (direkt)" : "Fix-Strafe buchen (kein Rad)",
+      bodyHtml: `<div class="empty-state">Aktuell keine Spieler verfügbar.</div>`,
+      footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Schließen</button>`
+    });
+    return;
+  }
   openModal({
-    title: "Fix-Strafe buchen (kein Rad)",
+    title: directOnly ? "Fix-Strafe buchen (direkt)" : "Fix-Strafe buchen (kein Rad)",
     bodyHtml: `
       <div class="text-xs dim" style="margin-bottom:12px;">
-        Wird direkt ohne Alarm und ohne Glücksrad in der Gerichts-Historie verbucht.
+        Wird direkt ${directOnly ? "ohne Alarm" : "ohne Alarm und ohne Glücksrad"} in der Gerichts-Historie verbucht.
         <br />Hinweis: Volles Glas verschüttet (Deckel + 3), absichtlich umgeworfen (Deckel + 3) und Kulanz-Skip (Deckel) ersetzen den Loch-Score — das setzt du über <strong>„Admin: Score ändern“</strong> am Loch.
       </div>
       <label class="field-label" for="fixed-player">Spieler</label>
@@ -439,23 +458,33 @@ export function openFixedPenaltyModal({
 
     const confirmed = await confirmAction({
       title: "Fix-Strafe einloggen",
-      message: `${target.name}: „${penalty.label}“ (+${penalty.points} Punkt${penalty.points === 1 ? "" : "e"}, kein Rad) verbindlich verbuchen?`,
+      message: `${target.name}: „${penalty.label}“ (+${penalty.points} Punkt${penalty.points === 1 ? "" : "e"}${directOnly ? "" : ", kein Rad"}) verbindlich verbuchen?`,
       confirmText: "Ja, verbuchen",
       cancelText: "Abbrechen"
     });
     if (!confirmed) return;
 
-    closeModal();
-    await bookCourtHistoryEntry({
-      playerId: target.id,
-      playerName: target.name,
-      reason: penalty.label,
-      kind: "fixed",
-      points: penalty.points,
-      handicap: penalty.handicap || 0,
-      ruleKey: `fixed:${penalty.id}`,
-      holeId
-    });
+    const submitHoleId = state?.room ? getCurrentRuleHoleId(state.room) : "pre_game";
+    const submitBtn = document.getElementById("fixed-submit-btn");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const saved = await bookCourtHistoryEntry({
+        playerId: target.id,
+        playerName: target.name,
+        reason: penalty.label,
+        kind: "fixed",
+        points: penalty.points,
+        handicap: penalty.handicap || 0,
+        ruleKey: `fixed:${penalty.id}`,
+        holeId: submitHoleId
+      });
+      if (saved) closeModal();
+      else if (submitBtn) submitBtn.disabled = false;
+    } catch (error) {
+      console.error("Fix-Strafe konnte nicht gespeichert werden:", error);
+      showToast("Fix-Strafe konnte nicht gespeichert werden. Bitte erneut versuchen.", "error");
+      if (submitBtn) submitBtn.disabled = false;
+    }
   });
 }
 
@@ -769,7 +798,7 @@ export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
   const nodesSvg = points
     .map(({ x, y, hole }) => {
       const isSelected = hole.id === expandedHoleId;
-      const hasPin = typeof hole.lat === "number" && typeof hole.lng === "number";
+      const hasPin = Number.isFinite(hole.lat) && Number.isFinite(hole.lng);
       const safeName = String(hole.name || "Loch");
       const shortName = safeName.length > 13 ? `${safeName.slice(0, 12)}…` : safeName;
       const categoryLabel = hole.category || getDrinkMeta(hole.drinkCategory).label;
@@ -781,12 +810,12 @@ export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
       const avatars = renderSvgAvatarCluster(x, y - 36, atHole, myPid, { align: "center" });
 
       return `
-        <g class="course-node" data-action="select-map-hole" data-hole-id="${escapeHtml(hole.id)}">
+        <g class="course-node" data-action="select-map-hole" data-hole-id="${escapeHtml(String(hole.id))}">
           <g transform="translate(${x - 23} ${y - 27})">${flag}</g>
           ${hasPin ? `<circle cx="${x + 14}" cy="${y - 14}" r="4.5" fill="#48a9ff" stroke="#08110c" stroke-width="1.5" />` : ""}
           ${avatars}
           <text x="${x}" y="${y + 34}" text-anchor="middle" fill="#dce7e1" font-size="11" font-weight="600">${escapeHtml(shortName)}</text>
-          <text x="${x}" y="${y + 47}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(categoryLabel)} · P${hole.par}</text>
+          <text x="${x}" y="${y + 47}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(categoryLabel)} · P${escapeHtml(String(hole.par))}</text>
         </g>
       `;
     })
@@ -819,10 +848,16 @@ let leafletMap = null;
 let leafletContainer = null;
 let markersLayer = null;
 let playersLayer = null;
+const playerMarkers = new Map();
 let gpsMarker = null;
 let currentPinHandler = null;
 let hasAutoFitted = false;
 let attemptedAutoLocate = false;
+let invalidateSizeTimer = null;
+let leafletSessionGeneration = 0;
+const mapPlaceSearchCache = new Map();
+const inFlightMapPlaceSearches = new Map();
+let lastMapPlaceRequestAt = 0;
 
 export function getLastKnownLocation() {
   try {
@@ -830,7 +865,7 @@ export function getLastKnownLocation() {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (Date.now() - (Number(parsed?.ts) || 0) > LAST_LOC_MAX_AGE_MS) return null;
-    if (typeof parsed?.lat === "number" && typeof parsed?.lng === "number") return parsed;
+    if (Number.isFinite(parsed?.lat) && Number.isFinite(parsed?.lng)) return parsed;
     return null;
   } catch {
     return null;
@@ -851,7 +886,16 @@ export function markAutoLocateAttempted() {
   attemptedAutoLocate = true;
 }
 
+export function getLeafletSessionGeneration() {
+  return leafletSessionGeneration;
+}
+
 export function resetLeafletSession() {
+  leafletSessionGeneration += 1;
+  if (invalidateSizeTimer) {
+    clearTimeout(invalidateSizeTimer);
+    invalidateSizeTimer = null;
+  }
   if (leafletMap) {
     leafletMap.remove();
     leafletMap = null;
@@ -859,6 +903,7 @@ export function resetLeafletSession() {
   leafletContainer = null;
   markersLayer = null;
   playersLayer = null;
+  playerMarkers.clear();
   gpsMarker = null;
   currentPinHandler = null;
   hasAutoFitted = false;
@@ -914,7 +959,7 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
   }
 
   if (!leafletMap) {
-    const firstPin = holes.find((h) => typeof h.lat === "number" && typeof h.lng === "number");
+    const firstPin = holes.find((h) => Number.isFinite(h.lat) && Number.isFinite(h.lng));
     const lastLoc = getLastKnownLocation();
     const center = firstPin
       ? [firstPin.lat, firstPin.lng]
@@ -947,11 +992,10 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
 
   // Marker-Layer aktualisieren (ohne Karte neu aufzubauen)
   markersLayer.clearLayers();
-  playersLayer.clearLayers();
   const coords = [];
 
   holes.forEach((h) => {
-    if (typeof h.lat !== "number" || typeof h.lng !== "number") return;
+    if (!Number.isFinite(h.lat) || !Number.isFinite(h.lng)) return;
     coords.push([h.lat, h.lng]);
     const status = h.evaluated ? "done" : h.id === expandedHoleId ? "active" : "upcoming";
     const icon = createGolfMapIcon(
@@ -961,7 +1005,7 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
       Boolean(myPid && h.checkIns?.[myPid])
     );
     const m = L.marker([h.lat, h.lng], { icon });
-    m.bindTooltip(`Loch ${h.order}: ${h.name}`, { direction: "top", offset: [0, -14] });
+    m.bindTooltip(`Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}`, { direction: "top", offset: [0, -14] });
     m.on("click", () => {
       if (typeof onHoleClick === "function") onHoleClick(h.id);
     });
@@ -978,28 +1022,58 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
   }
 
   // Spieler-Positionen auf OSM-Karte zeichnen
+  const desiredPlayerMarkers = new Map();
+  const setPlayerMarker = (key, { lat, lng, icon, popupHtml, tooltipHtml, zIndexOffset }) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+    desiredPlayerMarkers.set(key, true);
+    const iconSignature = `${icon.options.html}|${icon.options.iconSize.join(",")}`;
+    let record = playerMarkers.get(key);
+    if (!record) {
+      const marker = L.marker([lat, lng], { icon, zIndexOffset }).addTo(playersLayer);
+      marker.bindPopup(popupHtml);
+      marker.bindTooltip(tooltipHtml, {
+        direction: key.startsWith("transit:") ? "top" : "bottom",
+        offset: key.startsWith("transit:") ? [0, -14] : [0, 14]
+      });
+      record = { marker, popupHtml, tooltipHtml, iconSignature };
+      playerMarkers.set(key, record);
+      return;
+    }
+
+    record.marker.setLatLng([lat, lng]);
+    if (record.iconSignature !== iconSignature) {
+      record.marker.setIcon(icon);
+      record.iconSignature = iconSignature;
+    }
+    if (record.popupHtml !== popupHtml) record.marker.setPopupContent(popupHtml);
+    if (record.tooltipHtml !== tooltipHtml) record.marker.setTooltipContent(tooltipHtml);
+    record.popupHtml = popupHtml;
+    record.tooltipHtml = tooltipHtml;
+  };
+
   if (room && holes.length > 0) {
     const pos = computePlayerMapPositions(room, holes);
 
     pos.holeClusters.forEach(({ hole, players }) => {
-      if (typeof hole.lat !== "number" || typeof hole.lng !== "number" || !players.length) return;
+      if (!Number.isFinite(hole.lat) || !Number.isFinite(hole.lng) || !players.length) return;
       const icon = createPlayerClusterIcon(L, players, myPid, false);
-      const marker = L.marker([hole.lat, hole.lng], {
-        icon,
-        zIndexOffset: 500
-      });
       const listHtml = players.map((p) =>
         `<div><strong>${escapeHtml(p.name)}</strong> · ${p.status === "locked" ? "Score ✓" : p.status === "done" ? "fertig" : "eingecheckt"}</div>`
       ).join("");
-      marker.bindPopup(`<div style="font-size:12px;"><strong>Loch ${escapeHtml(String(hole.order))}: ${escapeHtml(hole.name)}</strong>${listHtml}</div>`);
-      marker.bindTooltip(players.map((p) => p.name).join(", "), { direction: "bottom", offset: [0, 14] });
-      marker.addTo(playersLayer);
+      setPlayerMarker(`hole:${hole.id}`, {
+        lat: hole.lat,
+        lng: hole.lng,
+        icon,
+        popupHtml: `<div style="font-size:12px;"><strong>Loch ${escapeHtml(String(hole.order))}: ${escapeHtml(hole.name)}</strong>${listHtml}</div>`,
+        tooltipHtml: players.map((p) => escapeHtml(p.name)).join(", "),
+        zIndexOffset: 500
+      });
     });
 
     pos.transitClusters.forEach(({ fromHole, toHole, players }) => {
       if (!players.length) return;
-      const fromPinned = typeof fromHole.lat === "number" && typeof fromHole.lng === "number";
-      const toPinned = typeof toHole.lat === "number" && typeof toHole.lng === "number";
+      const fromPinned = Number.isFinite(fromHole.lat) && Number.isFinite(fromHole.lng);
+      const toPinned = Number.isFinite(toHole.lat) && Number.isFinite(toHole.lng);
       if (!fromPinned && !toPinned) return;
       const lat = fromPinned && toPinned
         ? (fromHole.lat + toHole.lat) / 2
@@ -1012,12 +1086,22 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
           ? fromHole.lng + 0.00045
           : toHole.lng - 0.00045;
       const icon = createPlayerClusterIcon(L, players, myPid, true);
-      const marker = L.marker([lat, lng], { icon, zIndexOffset: 550 });
       const listHtml = players.map((p) => `<div><strong>${escapeHtml(p.name)}</strong></div>`).join("");
-      marker.bindPopup(`<div style="font-size:12px;"><strong>🚶 Unterwegs → Loch ${escapeHtml(String(toHole.order))}</strong>${listHtml}</div>`);
-      marker.bindTooltip(`Unterwegs → L${toHole.order}: ${players.map((p) => p.name).join(", ")}`, { direction: "top", offset: [0, -14] });
-      marker.addTo(playersLayer);
+      setPlayerMarker(`transit:${fromHole.id}:${toHole.id}`, {
+        lat,
+        lng,
+        icon,
+        popupHtml: `<div style="font-size:12px;"><strong>🚶 Unterwegs → Loch ${escapeHtml(String(toHole.order))}</strong>${listHtml}</div>`,
+        tooltipHtml: `Unterwegs → L${escapeHtml(String(toHole.order))}: ${players.map((p) => escapeHtml(p.name)).join(", ")}`,
+        zIndexOffset: 550
+      });
     });
+  }
+
+  for (const [key, record] of playerMarkers) {
+    if (desiredPlayerMarkers.has(key)) continue;
+    playersLayer.removeLayer(record.marker);
+    playerMarkers.delete(key);
   }
 
   // Wenn ein gespeicherter GPS-Punkt existiert, blauen Punkt anzeigen
@@ -1039,7 +1123,9 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
     else leafletMap.fitBounds(coords, { padding: [40, 40] });
   }
 
-  setTimeout(() => {
+  if (invalidateSizeTimer) clearTimeout(invalidateSizeTimer);
+  invalidateSizeTimer = setTimeout(() => {
+    invalidateSizeTimer = null;
     if (leafletMap) leafletMap.invalidateSize();
   }, 60);
 
@@ -1059,7 +1145,7 @@ export function setLeafletPinningClass(active) {
 export function fitLeafletToHoles(holes) {
   if (!leafletMap || !isLeafletAvailable()) return false;
   const coords = holes
-    .filter((h) => typeof h.lat === "number" && typeof h.lng === "number")
+    .filter((h) => Number.isFinite(h.lat) && Number.isFinite(h.lng))
     .map((h) => [h.lat, h.lng]);
   if (coords.length === 0) {
     const loc = getLastKnownLocation();
@@ -1075,18 +1161,25 @@ export function fitLeafletToHoles(holes) {
 }
 
 export function locateUserOnMap(onResult, onError) {
+  const generation = leafletSessionGeneration;
+  const isCurrentSession = () => generation === leafletSessionGeneration;
   const isLocalhost = ["localhost", "127.0.0.1", "::1"].includes(window.location.hostname);
   if (!window.isSecureContext && !isLocalhost) {
-    onError?.("Standort braucht HTTPS (oder localhost). Nutze sonst die Ortssuche.");
+    if (isCurrentSession()) onError?.("Standort braucht HTTPS (oder localhost). Nutze sonst die Ortssuche.");
     return;
   }
   if (!navigator.geolocation) {
-    onError?.("Standort wird auf diesem Gerät nicht unterstützt. Nutze die Ortssuche.");
+    if (isCurrentSession()) onError?.("Standort wird auf diesem Gerät nicht unterstützt. Nutze die Ortssuche.");
     return;
   }
 
   const handleSuccess = (pos) => {
+    if (!isCurrentSession()) return;
     const { latitude, longitude } = pos.coords;
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+      onError?.("Standortdaten sind ungültig. Nutze sonst die Ortssuche.");
+      return;
+    }
     saveLastKnownLocation(latitude, longitude);
     if (leafletMap && isLeafletAvailable()) {
       const L = window.L;
@@ -1114,16 +1207,19 @@ export function locateUserOnMap(onResult, onError) {
   navigator.geolocation.getCurrentPosition(
     handleSuccess,
     (err) => {
+      if (!isCurrentSession()) return;
       if (err?.code === 2 || err?.code === 3) {
         // Fallback ohne High-Accuracy (schneller in Innenräumen / am Desktop)
         navigator.geolocation.getCurrentPosition(
           handleSuccess,
-          (err2) => onError?.(formatGeoError(err2)),
+          (err2) => {
+            if (isCurrentSession()) onError?.(formatGeoError(err2));
+          },
           { enableHighAccuracy: false, timeout: 9000, maximumAge: 120000 }
         );
         return;
       }
-      onError?.(formatGeoError(err));
+      if (isCurrentSession()) onError?.(formatGeoError(err));
     },
     { enableHighAccuracy: true, timeout: 7000, maximumAge: 15000 }
   );
@@ -1132,15 +1228,36 @@ export function locateUserOnMap(onResult, onError) {
 export async function searchMapPlaces(query) {
   const clean = String(query || "").trim();
   if (clean.length < 2) return [];
-  const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=de&q=${encodeURIComponent(clean)}`;
-  const res = await fetch(url, { headers: { Accept: "application/json" } });
-  if (!res.ok) throw new Error("Ortssuche fehlgeschlagen");
-  const data = await res.json();
-  return (Array.isArray(data) ? data : []).map((item) => ({
-    label: String(item.display_name || clean).split(",").slice(0, 3).join(","),
-    lat: Number(item.lat),
-    lng: Number(item.lon)
-  })).filter((x) => Number.isFinite(x.lat) && Number.isFinite(x.lng));
+  const key = clean.toLocaleLowerCase("de");
+  const cached = mapPlaceSearchCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.results;
+  if (inFlightMapPlaceSearches.has(key)) return inFlightMapPlaceSearches.get(key);
+
+  const searchPromise = (async () => {
+    const waitMs = Math.max(0, 1200 - (Date.now() - lastMapPlaceRequestAt));
+    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    lastMapPlaceRequestAt = Date.now();
+    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=de&q=${encodeURIComponent(clean)}`;
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!res.ok) throw new Error("Ortssuche fehlgeschlagen");
+    const data = await res.json();
+    const results = (Array.isArray(data) ? data : []).map((item) => ({
+      label: String(item.display_name || clean).split(",").slice(0, 3).join(","),
+      lat: Number(item.lat),
+      lng: Number(item.lon)
+    })).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
+    mapPlaceSearchCache.set(key, { results, expiresAt: Date.now() + 1200 });
+    if (mapPlaceSearchCache.size > 20) {
+      mapPlaceSearchCache.delete(mapPlaceSearchCache.keys().next().value);
+    }
+    return results;
+  })();
+  inFlightMapPlaceSearches.set(key, searchPromise);
+  try {
+    return await searchPromise;
+  } finally {
+    inFlightMapPlaceSearches.delete(key);
+  }
 }
 
 /* =========================================================
