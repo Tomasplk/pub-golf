@@ -167,12 +167,12 @@ export const FIXED_PENALTIES = [
   { id: "late_hole", label: "Zu spät am Loch", points: 1, handicap: 0, kind: "fixed" }
 ];
 
-export const HOLE_CATEGORY_DEFAULTS = {
-  Mini: { par: 2, cap: 2 },
-  Normal: { par: 3, cap: 3 },
-  "Groß": { par: 4, cap: 4 },
-  Shot: { par: 1, cap: 2 }
-};
+export const HOLE_CATEGORY_DEFAULTS = Object.fromEntries(
+  DRINK_ORDER.map((key) => {
+    const category = DRINK_CATEGORIES[key];
+    return [category.label, { par: category.par, cap: category.deckel }];
+  })
+);
 
 export const DRINK_PRESETS = [
   "Helles 0,5l",

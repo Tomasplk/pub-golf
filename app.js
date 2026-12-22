@@ -1937,17 +1937,11 @@ function openConfirmLockModal(holeId, { actualSips, skipped }) {
 
 function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null, lng = null } = {}) {
   const isEdit = Boolean(existingHole);
-  const categoryToDrinkCategory = {
-    Mini: "mini",
-    Normal: "normal",
-    "Groß": "gross",
-    Shot: "shot"
-  };
   const existingDrinkCategory = existingHole?.drinkCategory || "normal";
   const currentCategory = existingHole?.category ||
     DRINK_CATEGORIES[existingDrinkCategory]?.label ||
     "Normal";
-  const categories = Object.keys(HOLE_CATEGORY_DEFAULTS);
+  const categories = DRINK_ORDER.map((key) => DRINK_CATEGORIES[key].label);
   if (!categories.includes(currentCategory)) categories.push(currentCategory);
   const currentDefaults = HOLE_CATEGORY_DEFAULTS[currentCategory] || {
     par: existingHole?.par ?? getDrinkMeta(existingDrinkCategory).par,
@@ -2014,8 +2008,7 @@ function openHoleEditorModal(existingHole = null, { isExtra = false, lat = null,
     const name = $("#hole-name")?.value?.trim() || "";
     if (!name) return showToast("Bitte Namen eingeben.", "error");
     const category = categoryEl?.value || "Normal";
-    const drinkCategory = categoryToDrinkCategory[category] ||
-      Object.keys(DRINK_CATEGORIES).find((key) => DRINK_CATEGORIES[key].label === category) ||
+    const drinkCategory = Object.keys(DRINK_CATEGORIES).find((key) => DRINK_CATEGORIES[key].label === category) ||
       existingDrinkCategory;
     const drink = $("#hole-drink")?.value?.trim() || "";
     const drinkAlt = $("#hole-drink-alt")?.value?.trim() || "";
@@ -2494,16 +2487,16 @@ function renderScorecardBreakdownTable() {
           <tr>
             <th class="col-player">Spieler</th>
             ${holes.map((hole) => `
-              <th title="${escapeHtml(hole.drink || hole.name || "")}">
+              <th class="col-hole" title="${escapeHtml(hole.drink || hole.name || "")}">
                 L${escapeHtml(String(hole.number ?? hole.order ?? ""))}
                 <div class="text-xs dim">P${escapeHtml(String(hole.par ?? ""))}</div>
               </th>
             `).join("")}
-            <th class="scorecard-sep">Löcher</th>
-            <th>Strafen</th>
-            <th>Hcp</th>
-            <th>Bonus</th>
-            <th class="scorecard-sep">Gesamt</th>
+            <th class="scorecard-summary scorecard-summary-holes">Löcher</th>
+            <th class="scorecard-summary scorecard-summary-penalties">Strafen</th>
+            <th class="scorecard-summary scorecard-summary-hcp">Hcp</th>
+            <th class="scorecard-summary scorecard-summary-bonus">Bonus</th>
+            <th class="scorecard-summary scorecard-summary-total">Gesamt</th>
           </tr>
         </thead>
         <tbody>
@@ -2512,24 +2505,25 @@ function renderScorecardBreakdownTable() {
               <td class="col-player">${escapeHtml(row.playerName)}</td>
               ${holes.map((hole) => {
                 const item = row.holeItems.find((score) => score.holeId === hole.id);
-                if (!item || item.points == null) return `<td class="dim">–</td>`;
+                if (!item || item.points == null) return `<td class="col-hole dim">–</td>`;
                 const cls = item.points < 0 ? "score-under" : item.points > 0 ? "score-over" : "";
                 const score = hole.scores?.[row.playerId];
                 const editAttrs = state.isHost && score?.locked
                   ? `data-action="admin-edit-score" data-hole-id="${escapeHtml(hole.id)}" data-player-id="${escapeHtml(row.playerId)}"`
                   : "";
-                return `<td class="${cls}" ${editAttrs}>${fmtSigned(item.points)}</td>`;
+                return `<td class="col-hole ${cls}" ${editAttrs}>${fmtSigned(item.points)}</td>`;
               }).join("")}
-              <td class="scorecard-sep">${fmtSigned(row.holePoints)}</td>
-              <td class="${row.penaltyPoints > 0 ? "score-over" : "dim"}">${fmtSigned(row.penaltyPoints)}</td>
-              <td class="${row.handicapPoints > 0 ? "score-hcp" : "dim"}">${fmtSigned(row.handicapPoints)}</td>
-              <td class="${row.bonusPoints < 0 ? "score-bonus" : "dim"}">${fmtSigned(row.bonusPoints)}</td>
-              <td class="scorecard-sep score-total">${fmtSigned(row.total)}</td>
+              <td class="scorecard-summary scorecard-summary-holes">${fmtSigned(row.holePoints)}</td>
+              <td class="scorecard-summary scorecard-summary-penalties ${row.penaltyPoints > 0 ? "score-over" : "dim"}">${fmtSigned(row.penaltyPoints)}</td>
+              <td class="scorecard-summary scorecard-summary-hcp ${row.handicapPoints > 0 ? "score-hcp" : "dim"}">${fmtSigned(row.handicapPoints)}</td>
+              <td class="scorecard-summary scorecard-summary-bonus ${row.bonusPoints < 0 ? "score-bonus" : "dim"}">${fmtSigned(row.bonusPoints)}</td>
+              <td class="scorecard-summary scorecard-summary-total score-total">${fmtSigned(row.total)}</td>
             </tr>
           `).join("")}
         </tbody>
       </table>
     </div>
+    <div class="scorecard-scroll-hint text-xs dim">Scorecard horizontal wischen, um alle Löcher und Summen zu sehen.</div>
     <div class="text-xs dim" style="margin-top:8px;">
       Tipp auf einen Namen öffnet die Einzel-Rechnung.${state.isHost ? " Auf einen Loch-Score tippen, um ihn zu korrigieren." : ""}
     </div>

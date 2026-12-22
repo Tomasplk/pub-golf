@@ -107,7 +107,7 @@ h1, h2, h3, h4, p { margin: 0; }
 
 .banner-root {
   position: fixed;
-  top: calc(env(safe-area-inset-top) + 12px);
+  top: calc(env(safe-area-inset-top) + var(--header-height) + 12px);
   left: 12px;
   right: 12px;
   z-index: 200;
@@ -1240,6 +1240,9 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 
 .mini-feed-card {
+  position: sticky;
+  top: calc(var(--header-height) + env(safe-area-inset-top) + 8px);
+  z-index: 20;
   width: 100%;
   text-align: left;
   padding: 9px 12px;
@@ -1445,10 +1448,14 @@ h1, h2, h3, h4, p { margin: 0; }
 .scorecard-wrap {
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
 }
 
 .scorecard-table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
@@ -1467,11 +1474,65 @@ h1, h2, h3, h4, p { margin: 0; }
   position: sticky;
   left: 0;
   z-index: 2;
+  width: 112px;
+  min-width: 112px;
+  max-width: 112px;
   background: #0d1d15;
   text-align: left;
   padding-left: 10px;
   padding-right: 12px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scorecard-table th.col-player {
+  z-index: 3;
+}
+
+.scorecard-table th.col-hole,
+.scorecard-table td.col-hole {
+  width: 50px;
+  min-width: 50px;
+}
+
+.scorecard-table th.scorecard-summary,
+.scorecard-table td.scorecard-summary {
+  background: rgba(212, 175, 55, 0.055);
+}
+
+.scorecard-table th.scorecard-summary {
+  color: var(--gold-bright);
+  font-size: 11px;
+}
+
+.scorecard-summary-holes {
+  border-left: 2px solid rgba(216, 180, 78, 0.55) !important;
+}
+
+.scorecard-summary-penalties,
+.scorecard-summary-hcp,
+.scorecard-summary-bonus {
+  border-left: 1px solid rgba(216, 180, 78, 0.16);
+}
+
+.scorecard-summary-holes,
+.scorecard-summary-penalties {
+  min-width: 62px;
+}
+
+.scorecard-summary-hcp,
+.scorecard-summary-bonus {
+  min-width: 54px;
+}
+
+.scorecard-summary-total {
+  min-width: 68px;
+  border-left: 2px solid rgba(216, 180, 78, 0.55) !important;
+}
+
+.scorecard-scroll-hint {
+  display: none;
 }
 
 .scorecard-row {
@@ -1482,15 +1543,43 @@ h1, h2, h3, h4, p { margin: 0; }
   background: rgba(216, 180, 78, 0.08);
 }
 
-.scorecard-sep {
-  border-left: 1px solid rgba(216, 180, 78, 0.22);
-}
-
 .score-under { color: #6ee7b7; font-weight: 700; }
 .score-over  { color: #f2a67a; font-weight: 600; }
 .score-hcp   { color: #f3dd92; font-weight: 600; }
 .score-bonus { color: #d8b44e; font-weight: 700; }
 .score-total { color: #fff; font-weight: 800; font-size: 13.5px; }
+
+@media (max-width: 480px) {
+  .scorecard-table {
+    font-size: 11.5px;
+  }
+
+  .scorecard-table th,
+  .scorecard-table td {
+    padding: 8px 5px;
+  }
+
+  .scorecard-table th.col-player,
+  .scorecard-table td.col-player {
+    width: 96px;
+    min-width: 96px;
+    max-width: 96px;
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .scorecard-table th.col-hole,
+  .scorecard-table td.col-hole {
+    width: 44px;
+    min-width: 44px;
+  }
+
+  .scorecard-scroll-hint {
+    display: block;
+    margin-top: 6px;
+    text-align: center;
+  }
+}
 
 .breakdown-section {
   margin-bottom: 12px;
