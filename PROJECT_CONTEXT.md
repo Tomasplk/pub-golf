@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 bereinigt (`?v=20261222j`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
+> Stand: Etappe 2 + Batch A/B/C (`?v=20261223e`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
 
 ## 1. Projektüberblick & Tech-Stack
 
@@ -27,12 +27,15 @@
 
 `rooms/{roomCode}/`
 - `meta`: `createdAt`, `status` (`setup` | `live`), `routeLocked`, `currentHoleId`, `hostPlayerId`, `adminPin`
-- `settings`: `fifoMaxRules` (`0|1|2|3`), `cardsEnabled`, `timeBombEnabled`, `caddySwapEnabled`, `petzMode` (`wheel_and_direct|direct_only|off`), `dresscodeEnabled`, `fixPenaltiesEnabled`
-- `players/{playerId}`: `name`, `isNonAlcoholic`, `paused`, `removed`, `isAdmin?` (delegierte Admin-Rechte), `activeDeviceToken?` (aktives Browser-Gerät), `dresscodeBonus`, `yellowCard`, `crowns`, `penaltiesTotal`, `bonusTotal`, `courtCount`, `cursesPlayed`, `joinedAt`, plus 3-Phasen-Buckets (`activeThisHole`, `pendingNextHole`, `pendingAfterNext` mit `wheelHandicap` und `wheelHandicapHistoryIds`)
+- `settings`: `fifoMaxRules` (`0|1|2|3`), `cardsEnabled`, `timeBombEnabled`, `caddySwapEnabled`, `petzMode` (`wheel_and_direct|direct_only|off`), `dresscodeEnabled`, `fixPenaltiesEnabled`, `disabledRuleIds` (`{ [ruleId]: true }`), `disabledCardIds` (`{ [cardId]: true }`, vorbereitet für Etappe 3)
+- `players/{playerId}`: `name`, `isNonAlcoholic`, `paused`, `removed`, `isAdmin?` (delegierte Admin-Rechte), `activeDeviceToken?` (aktives Browser-Gerät), `dresscodeBonus`, `yellowCard`, `crowns`, `penaltiesTotal`, `bonusTotal`, `courtCount`, `cursesPlayed`, `joinedAt`, plus 3-Phasen-Buckets (`activeThisHole`, `pendingNextHole`, `pendingAfterNext` mit `wheelHandicap`, `wheelHandicapHistoryIds`, `cardBlocked`, `cardBlockedHistoryIds`)
 - `holes/{holeId}`: `order`, `name`, `category`, `drink`, `drinkAlt`, `drinkCategory`, `par`, `deckel`, `cap`, `isExtra`, `lat?`, `lng?`, `started`, `evaluated`, `evaluatedAt?`, `ruleStepDone`, `bossId`, `winnerIds`, `checkIns/{playerId}`, `scores/{playerId}` (`actualSips`, `preloadApplied`, `wheelHandicapHistoryIds`, `hasGegenwind`, `skipped`, `kulanzSkip`, `fullSpill`, `deliberateSpill`, `locked`, `effectiveScore`, `crown`, `lockedAt`, `editedByAdminAt?`)
-- `fifo/active`: Array aktiver Regel-Instanzen (`uid`, `ruleId`, `addedAt`, `holeId`, `activatedBy`, plus `tabuWords` / `thumbMasterId` / `buddyGroups`)
-- `court/activeCase`: `null` oder aktiver Fall (`caseId`, `status`: `pending|spinning|resolved`, `kind`: `wheel`, `accusedId`, `accuserId`, `reason`, `ruleKey`, `holeId`, `spinId?`, `spinStartedAt?`, `spinnerId?`, `targetSliceIdx?`, `targetRotation?`, `historyId?`, ...)
-- `court/history/{historyId}`: `ts`, `accusedId`, `playerName`, `accuserId`, `reason`, `resolutionType`, `ruleKey`, `holeId`, `label`, `emoji`, `appliedSummary`, `yellowTriggered`, `penaltyPointsAdded`, `wheelHandicapAdded`, `handicapTargetBucket`, `yellowCardSet`, `yellowCardCleared`, `resolvedBy`, `undone`, `undoneAt?`, `undoBucket?`, `redoneAt?`
+- `fifo/active`: Array aktiver Regel-Instanzen (`uid`, `ruleId`, `addedAt`, `holeId`, `activatedBy`, plus `customText` / `tabuWords` / `thumbMasterId` / `buddyGroups`)
+- `ruleDraft`: `null` oder offene Regelwahl (`draftId`, `sourceHoleId`, `sourceHoleOrder`, `chooserId`, `chooserName`, `options[]`, `createdAt`)
+- `queuedRule`: `null` oder gewählte, auf Check-in wartende Regel (`uid`, `ruleId`, `title`, `short`, `detail`, `isCustom`, `needsInput`, `special`, `customText`, `tabuWords`, `activateAfterHoleOrder`, `pickedById`, `pickedByName`, `createdAt`)
+- `rulesState/usedRuleIds`: Array bereits gewählter nicht-wiederholbarer Regel-IDs
+- `court/activeCase`: `null` oder aktiver Fall (`caseId`, `status`: `pending|spinning|resolved`, `kind`: `wheel`, `accusedId`, `accuserId`, `reason`, `ruleKey`, `holeId`, `spinId?`, `spinStartedAt?`, `spinnerId?`, `targetSliceIdx?`, `targetRotation?`, `historyId?`, `blindCardPending?`, `blindCardFallbackApplied?`, `blindCardPenaltyUndone?`, `cardBlockedAdded?`, ...)
+- `court/history/{historyId}`: `ts`, `accusedId`, `playerName`, `accuserId`, `reason`, `resolutionType`, `ruleKey`, `holeId`, `label`, `emoji`, `appliedSummary`, `yellowTriggered`, `penaltyPointsAdded`, `wheelHandicapAdded`, `handicapTargetBucket`, `cardBlockedAdded`, `blindCardPending`, `blindCardFallbackApplied`, `blindCardPenaltyUndone`, `yellowCardSet`, `yellowCardCleared`, `resolvedBy`, `undone`, `undoneAt?`, `undoBucket?`, `undoCardBlockedBucket?`, `redoneAt?`
 - `liveFeed/{eventId}`: `ts`, `type`, `text`, `byHost`, `playerId?` (ermöglicht gezielte Host-Bereinigung von Einträgen)
 - `rejoinRequests/{reqId}`: `targetPid`, `targetName`, `deviceToken`, `note?`, `status` (`pending|approved|rejected`), `createdAt`, `decidedAt?`, `decidedBy?` (Gerätewechsel-Freigabe)
 
@@ -55,7 +58,10 @@
    - **Verstoß-Limit:** Max. **2× strafbar pro Spieler, Regel & Loch** (Undo hebt den Zähler wieder auf; geprüft in UI, `createCourtCase` & `bookCourtHistoryEntry`).
    - Beim Senken von `fifoMaxRules` werden überzählige älteste Regeln nach Bestätigungs-Pop-up entfernt.
 4. **Glücksrad (12 Felder) & Direkt-Buttons:**
-   - 4× `0` direkte Punkte (1× Freispruch, 2× Stamperl, 1× Gelbe Karte), 4× `+1`, 2× `+2`, 2× `Handicap +1` (Ø `0,67` direkte Punkte).
+   - Verteilung (keine gleichen Nachbarn, je 30°): **3× `+1`**, **2× `Handicap +1`**, **2× `Stamperl`**, **1× `+2`**, **1× `Gelbe Karte`**, **1× `Blinde Karte weg`**, **1× `Karten-Sperre`**, **1× `Freispruch`**.
+   - Reihenfolge (Index 0–11): `Frei`, `+1`, `Shot`, `Hcp +1`, `+1`, `Gelb`, `Shot`, `+2`, `Blind`, `Hcp +1`, `Sperre`, `+1`.
+   - `Blinde Karte weg`: Betroffener oder Admin kann bei 0 Handkarten einmalig `+1 Strafpunkt` (`blind-card-no-card`) verbuchen; Undo/Redo kennzeichnet `appliedSummary` sauber.
+   - `Karten-Sperre`: Sperrt aktive Handkarten fürs nächste Loch (`cardBlocked` / `cardBlockedHistoryIds`, inkl. Bucket-Shift & Undo/Redo).
    - Gelbe Karte aktiv → nächster gemeldeter Verstoß bucht direkt `+2` und entfernt die Gelbe Karte.
    - Direkt-Buttons: `+1`, `+2`, `Stamperl`, `Freispruch`.
    - Atomare Transaktion verhindert Doppelbuchungen und Überschreiben offener Fälle; nur betroffener Spieler oder Admin dürfen das Rad starten. Direkt-Strafen dürfen nur Admins vergeben.

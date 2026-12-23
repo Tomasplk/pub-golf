@@ -50,7 +50,7 @@ import {
   countPlayerRuleViolationsAtHole,
   computeStandings,
   computePlayerScoreBreakdown
-} from "./data.js?v=20261223d";
+} from "./data.js?v=20261223e";
 
 import {
   renderStepBar,
@@ -82,7 +82,7 @@ import {
   openPlayerPickerModal,
   openReportViolationModal,
   openFixedPenaltyModal
-} from "./features.js?v=20261223d";
+} from "./features.js?v=20261223e";
 
 /* =========================================================
    LOCAL STORAGE KEYS
@@ -1808,7 +1808,11 @@ async function evaluateHoleIfReady(holeId, force = false) {
       if (curr.queuedRule) {
         fallbackActivation = activateQueuedRuleInRoomTx(curr, holeId, true);
       }
-      if (!curr.ruleDraft) {
+      const currOrder = Number(hole.order ?? hole.number) || 0;
+      const hasNextHole = Object.values(curr.holes || {}).some(
+        (other) => other && (Number(other.order ?? other.number) || 0) > currOrder
+      );
+      if (hasNextHole && !curr.ruleDraft) {
         const { options, didResetUsedIds } = pickFifoOptions(curr, 3);
         if (didResetUsedIds) {
           curr.rulesState = { ...(curr.rulesState || {}), usedRuleIds: [] };
@@ -2892,6 +2896,18 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
     if (room.court?.activeCase?.historyId === historyId) {
       room.court.activeCase.blindCardPenaltyUndone = shouldUndo;
     }
+    if (current.blindCardPending && current.blindCardFallbackApplied) {
+      const baseSummary = String(current.appliedSummary || "")
+        .replace(/\s*\(Strafpunkt widerrufen\)\.?$/g, "")
+        .trim();
+      const nextSummary = shouldUndo
+        ? `${baseSummary} (Strafpunkt widerrufen)`.trim()
+        : baseSummary;
+      updatedEntry.appliedSummary = nextSummary;
+      if (room.court?.activeCase?.historyId === historyId) {
+        room.court.activeCase.appliedSummary = nextSummary;
+      }
+    }
 
     if (shouldUndo && handicap > 0 && !foundBucket && !scoreRefs.length) {
       missingHandicapReference = true;
@@ -3065,9 +3081,23 @@ async function pickRuleDraft(draftId, optionId, rawInput = "") {
   hideRuleDraftOverlay();
 
   const nextOrder = (queuedSnapshot.activateAfterHoleOrder || 0) + 1;
+  const committedRoom = tx.snapshot.val();
+  const targetHole = getSortedHoles(committedRoom).find(
+    (h) => (Number(h.order ?? h.number) || 0) === nextOrder
+  );
+  const hasTargetCheckIn = Boolean(
+    targetHole && Object.keys(targetHole.checkIns || {}).length > 0
+  );
   const label = getFifoRuleDisplayTitle(queuedSnapshot);
-  await addFeedAfterCommit("rule", `${queuedSnapshot.pickedByName} hat für Loch ${nextOrder} gewählt: „${label}“ (wartet auf Check-in).`);
-  showToast(`Wartet auf Loch ${nextOrder}: ${label}`, "success");
+  await addFeedAfterCommit(
+    "rule",
+    `${queuedSnapshot.pickedByName} hat für Loch ${nextOrder} gewählt: „${label}“${hasTargetCheckIn ? " (wird direkt aktiviert)." : " (wartet auf Check-in)."}`
+  );
+  if (hasTargetCheckIn) {
+    await activateQueuedRuleIfDue(targetHole.id);
+  } else {
+    showToast(`Wartet auf Loch ${nextOrder}: ${label}`, "success");
+  }
   return true;
 }
 
@@ -3583,7 +3613,7 @@ function syncCourtOverlay() {
   root.setAttribute("aria-hidden", "false");
 
   const histEntry = activeCase.historyId ? state.room?.court?.history?.[activeCase.historyId] : null;
-  const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}|${activeCase.status === "spinning" ? "" : `${Boolean(accused?.yellowCard)}|${settings.petzMode}|${Boolean(histEntry?.blindCardFallbackApplied)}|${Boolean(histEntry?.undone)}`}`;
+  const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}|${activeCase.status === "spinning" ? "" : `${Boolean(accused?.yellowCard)}|${settings.petzMode}|${Boolean(histEntry?.blindCardFallbackApplied)}|${Boolean(histEntry?.undone)}|${Boolean(activeCase.blindCardPenaltyUndone)}`}`;
 
   if (clapperResetTimer) {
     clearTimeout(clapperResetTimer);
@@ -3761,7 +3791,7 @@ function syncCourtOverlay() {
           <div class="wheel-result-box ${isDanger ? "is-danger" : isGood ? "is-good" : ""}">
             <div style="font-size:44px;line-height:1.1;">${escapeHtml(activeCase.emoji || "⚖️")}</div>
             <div class="card-title mt-2" style="font-size:20px;">${escapeHtml(activeCase.label)}</div>
-            <p class="text-sm muted mt-2">${escapeHtml(activeCase.appliedSummary)}</p>
+            <p class="text-sm muted mt-2">${escapeHtml(histEntry?.appliedSummary || activeCase.appliedSummary)}</p>
           </div>
           ${canApplyBlindFallback
             ? `<button type="button" class="btn btn-danger btn-block mt-2"
@@ -3819,9 +3849,10 @@ function syncRuleDraftOverlay() {
     state.playerId === draft.chooserId ||
     effectivePlayerId() === draft.chooserId;
   const nextOrder = (Number(draft.sourceHoleOrder) || 0) + 1;
-  const selectedOpt = (draft.options || []).find((o) => o.id === state.selectedRuleDraftOptionId) || null;
+  const selectedOpt = (draft.options || []).find((o) => o.id === state.selectedRuleDraftOptionId && isRuleEnabled(settings, o.id)) || null;
   const needsText = Boolean(selectedOpt && (selectedOpt.needsInput || selectedOpt.isCustom || selectedOpt.special === "tabu"));
-  const key = `${draft.draftId}|${canChoose}|${state.selectedRuleDraftOptionId || ""}`;
+  const enabledSig = (draft.options || []).map((o) => (isRuleEnabled(settings, o.id) ? "1" : "0")).join("");
+  const key = `${draft.draftId}|${canChoose}|${selectedOpt?.id || ""}|${enabledSig}`;
 
   root.classList.remove("hidden");
   root.setAttribute("aria-hidden", "false");
@@ -3829,31 +3860,50 @@ function syncRuleDraftOverlay() {
   state.renderedRuleDraftKey = key;
 
   const optionsHtml = (draft.options || []).map((opt) => {
-    const isSel = opt.id === state.selectedRuleDraftOptionId;
+    const isSel = selectedOpt?.id === opt.id;
+    const isOptEnabled = isRuleEnabled(settings, opt.id);
     const isCustomLike = Boolean(opt.needsInput || opt.isCustom || opt.special === "tabu");
+    const statusPill = !isOptEnabled
+      ? `<span class="badge">Deaktiviert</span>`
+      : isCustomLike
+        ? `<span class="badge badge-gold">Text nötig</span>`
+        : opt.isLanguage
+          ? `<span class="rule-cat-pill is-lang">Sprache</span>`
+          : `<span class="rule-cat-pill">${escapeHtml(getFifoCategoryLabel(opt.category))}</span>`;
     if (canChoose) {
       return `
-        <button type="button" class="rule-draft-option ${isSel ? "is-selected" : ""}"
+        <button type="button" class="rule-draft-option ${isSel ? "is-selected" : ""} ${!isOptEnabled ? "is-disabled" : ""}"
                 data-action="select-rule-draft-option"
-                data-option-id="${escapeHtml(String(opt.id))}">
+                data-option-id="${escapeHtml(String(opt.id))}"
+                ${!isOptEnabled ? "disabled" : ""}>
           <div class="row-between">
             <strong>${escapeHtml(opt.title)}</strong>
-            ${isCustomLike ? `<span class="badge badge-gold">Text nötig</span>` : opt.isLanguage ? `<span class="rule-cat-pill is-lang">Sprache</span>` : `<span class="rule-cat-pill">${escapeHtml(getFifoCategoryLabel(opt.category))}</span>`}
+            ${statusPill}
           </div>
           <span class="text-xs muted">${escapeHtml(opt.short || "")}</span>
         </button>
       `;
     }
     return `
-      <div class="rule-draft-option is-readonly">
+      <div class="rule-draft-option is-readonly ${!isOptEnabled ? "is-disabled" : ""}">
         <div class="row-between">
           <strong>${escapeHtml(opt.title)}</strong>
-          <span class="rule-cat-pill">${escapeHtml(getFifoCategoryLabel(opt.category))}</span>
+          ${!isOptEnabled ? `<span class="badge">Deaktiviert</span>` : `<span class="rule-cat-pill">${escapeHtml(getFifoCategoryLabel(opt.category))}</span>`}
         </div>
         <span class="text-xs muted">${escapeHtml(opt.short || "")}</span>
       </div>
     `;
   }).join("");
+
+  const tabuPresetButtons = selectedOpt?.special === "tabu"
+    ? `<div class="row-wrap mt-2">
+         ${TABU_PRESETS.map((set, idx) => `
+           <button type="button" class="btn btn-secondary btn-sm"
+                   data-action="pick-rule-draft-tabu-preset"
+                   data-preset-idx="${idx}">${escapeHtml(set.join(" · "))}</button>
+         `).join("")}
+       </div>`
+    : "";
 
   const customInputHtml = canChoose && needsText
     ? `<div class="card" style="padding:11px;border-color:var(--border-gold);">
@@ -3864,6 +3914,7 @@ function syncRuleDraftOverlay() {
                 maxlength="${selectedOpt.special === "tabu" ? "60" : "120"}"
                 value="${escapeHtml(state.ruleDraftInput || "")}"
                 placeholder="${selectedOpt.special === "tabu" ? "z. B. Bier, Trinken, Glas" : "z. B. Nur mit ausgestrecktem Arm trinken"}" />
+         ${tabuPresetButtons}
          <button type="button" class="btn btn-gold btn-block mt-2"
                  data-action="confirm-rule-draft"
                  data-draft-id="${escapeHtml(String(draft.draftId))}"
@@ -6127,6 +6178,9 @@ function bindEvents() {
       const draft = state.room?.ruleDraft;
       const opt = (draft?.options || []).find((o) => o.id === optId);
       if (!draft || !opt) return;
+      if (!isRuleEnabled(getSettings(), opt.id)) {
+        return showToast("Diese Regel wurde inzwischen deaktiviert.", "error");
+      }
       if (opt.needsInput || opt.isCustom || opt.special === "tabu") {
         state.selectedRuleDraftOptionId = opt.id;
         state.ruleDraftInput = opt.special === "tabu" ? pickRandomTabuWords().join(", ") : "";
@@ -6134,6 +6188,15 @@ function bindEvents() {
         return;
       }
       return runSafeAction(el, () => pickRuleDraft(draft.draftId, opt.id), "Regelwahl fehlgeschlagen.");
+    }
+    if (action === "pick-rule-draft-tabu-preset") {
+      const preset = TABU_PRESETS[Number(el.dataset.presetIdx)];
+      if (!preset) return;
+      const val = preset.join(", ");
+      state.ruleDraftInput = val;
+      const inputEl = $("#rule-draft-input");
+      if (inputEl) inputEl.value = val;
+      return;
     }
     if (action === "confirm-rule-draft") {
       const inputVal = $("#rule-draft-input")?.value ?? state.ruleDraftInput;

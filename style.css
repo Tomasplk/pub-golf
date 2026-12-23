@@ -2132,6 +2132,22 @@ h1, h2, h3, h4, p { margin: 0; }
   .drink-breakdown-table td:nth-child(3) { width: 57%; }
 }
 
+@media (max-width: 400px) {
+  .drink-category-card-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .drink-category-card-stats > div {
+    padding: 6px 4px;
+  }
+
+  .drink-category-card-stats span {
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
+}
+
 /* ===== Batch C.4: Sticky Live-Feed sauber ohne Doppel-Abstand ===== */
 .mini-feed-card {
   position: sticky;
@@ -2198,6 +2214,12 @@ button.rule-draft-option.is-selected {
 .rule-draft-option.is-readonly {
   cursor: default;
   opacity: 0.92;
+}
+
+.rule-draft-option.is-disabled {
+  opacity: 0.5;
+  border-style: dashed;
+  cursor: not-allowed;
 }
 
 .queued-rule-box {
