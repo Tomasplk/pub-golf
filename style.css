@@ -1321,6 +1321,10 @@ h1, h2, h3, h4, p { margin: 0; }
 }
 .lb-row.is-me { border-color: var(--border-gold); background: rgba(212, 175, 55, 0.07); }
 .lb-row.is-paused { opacity: 0.55; }
+.lb-row[role="button"] { cursor: pointer; transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease; }
+.lb-row[role="button"]:hover { border-color: var(--border-gold); background: rgba(212, 175, 55, 0.1); }
+.lb-row[role="button"]:active { transform: scale(0.995); background: rgba(212, 175, 55, 0.14); }
+.lb-row[role="button"]:focus-visible { outline: 2px solid var(--gold-bright); outline-offset: 2px; }
 
 .lb-rank {
   width: 28px;
@@ -2035,4 +2039,318 @@ h1, h2, h3, h4, p { margin: 0; }
     width: 18px;
     height: 18px;
   }
+}
+
+.drink-category-cards { display: none; }
+
+.wheel-odds-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 10px;
+  text-align: left;
+}
+
+@media (max-width: 600px) {
+  .drink-category-table-wrap { display: none; }
+  .drink-category-cards {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .drink-category-card {
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-soft);
+  }
+
+  .drink-category-card-heading {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 3px;
+    margin-bottom: 9px;
+  }
+
+  .drink-category-card-heading > * { overflow-wrap: anywhere; }
+
+  .drink-category-card-stats {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .drink-category-card-stats > div {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 6px 2px;
+    border-radius: var(--radius-sm);
+    background: rgba(0, 0, 0, 0.18);
+    text-align: center;
+  }
+
+  .drink-category-card-stats span {
+    color: var(--text-muted);
+    font-size: 10px;
+    line-height: 1.1;
+    overflow-wrap: anywhere;
+  }
+
+  .drink-category-card-stats strong {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .drink-category-table-wrap,
+  .drink-breakdown-table-wrap {
+    overflow: visible;
+    -webkit-overflow-scrolling: auto;
+  }
+
+  .drink-breakdown-table {
+    table-layout: fixed;
+  }
+
+  .drink-breakdown-table th,
+  .drink-breakdown-table td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    word-break: normal;
+    padding: 7px 5px;
+  }
+
+  .drink-breakdown-table th:nth-child(1),
+  .drink-breakdown-table td:nth-child(1) { width: 25%; }
+  .drink-breakdown-table th:nth-child(2),
+  .drink-breakdown-table td:nth-child(2) { width: 18%; }
+  .drink-breakdown-table th:nth-child(3),
+  .drink-breakdown-table td:nth-child(3) { width: 57%; }
+}
+
+/* ===== Batch C.4: Sticky Live-Feed sauber ohne Doppel-Abstand ===== */
+.mini-feed-card {
+  position: sticky;
+  top: calc(var(--header-height) + env(safe-area-inset-top));
+  z-index: 25;
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
+.tab-view > .card,
+.tab-view > .stack,
+.hole-card {
+  flex-shrink: 0;
+}
+
+/* ===== Batch B: Rule-Draft Overlay & Banner ===== */
+.rule-draft-root {
+  z-index: 165;
+  align-items: center;
+  padding: 14px;
+}
+
+.rule-draft-root .modal-sheet {
+  border-radius: 22px;
+  border-bottom: 1px solid var(--border-gold);
+  max-height: 90dvh;
+  max-width: 480px;
+}
+
+.rule-draft-banner {
+  width: 100%;
+  text-align: left;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-gold);
+  background: linear-gradient(120deg, rgba(212, 175, 55, 0.2), rgba(16, 28, 22, 0.96));
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.rule-draft-option {
+  width: 100%;
+  text-align: left;
+  padding: 12px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-soft);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+button.rule-draft-option:hover,
+button.rule-draft-option.is-selected {
+  border-color: var(--border-gold);
+  background: rgba(212, 175, 55, 0.13);
+}
+
+.rule-draft-option.is-readonly {
+  cursor: default;
+  opacity: 0.92;
+}
+
+.queued-rule-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-gold);
+  background: rgba(212, 175, 55, 0.08);
+  font-size: 12.5px;
+}
+
+/* ===== Batch C.1: Kompaktes Mini-Ranking im Route-Tab ===== */
+.mini-ranking-card {
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--border-gold);
+}
+
+.mini-ranking-header {
+  width: 100%;
+  padding: 10px 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: rgba(212, 175, 55, 0.07);
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mini-ranking-header:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: -2px;
+}
+
+.mini-ranking-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px 10px;
+}
+
+.mini-rank-row {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 13px;
+}
+
+.mini-rank-row.is-me {
+  border-color: var(--border-gold);
+  background: rgba(212, 175, 55, 0.1);
+}
+
+.mini-rank-row[role="button"] {
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.mini-rank-row[role="button"]:hover {
+  border-color: var(--border-gold);
+  background: rgba(212, 175, 55, 0.13);
+}
+
+.mini-rank-row[role="button"]:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 1px;
+}
+
+.mini-rank-pos {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-rank-row.is-first .mini-rank-pos {
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+  border: 1px solid var(--border-gold);
+}
+
+.mini-rank-main {
+  min-width: 0;
+}
+
+.mini-rank-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mini-rank-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-rank-score {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mini-rank-sep {
+  text-align: center;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-muted);
+  padding: 1px 0;
+}
+
+/* ===== Batch C.3: Deaktivierte Regeln im Pool ===== */
+.rule-pool-item.is-disabled {
+  opacity: 0.56;
+  border-style: dashed;
+}
+
+.rule-toggle-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid rgba(52, 168, 116, 0.45);
+  background: var(--green-soft);
+  color: #82e0b2;
+  white-space: nowrap;
+}
+
+.rule-toggle-btn.is-off {
+  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+}
+
+.wheel-odds-grid > span {
+  overflow-wrap: anywhere;
 }

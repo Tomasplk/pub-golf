@@ -18,6 +18,12 @@ import {
   DIRECT_PENALTIES,
   MAX_VIOLATIONS_PER_RULE_PER_HOLE,
   getFifoRule,
+  pickFifoOptions,
+  getFifoRuleDisplayTitle,
+  isCustomRuleTextActive,
+  normalizeRuleText,
+  isRuleEnabled,
+  isCardEnabled,
   cryptoPick,
   generateRoomCode,
   generateId,
@@ -44,7 +50,7 @@ import {
   countPlayerRuleViolationsAtHole,
   computeStandings,
   computePlayerScoreBreakdown
-} from "./data.js?v=20261222j";
+} from "./data.js?v=20261223d";
 
 import {
   renderStepBar,
@@ -76,7 +82,7 @@ import {
   openPlayerPickerModal,
   openReportViolationModal,
   openFixedPenaltyModal
-} from "./features.js?v=20261222j";
+} from "./features.js?v=20261223d";
 
 /* =========================================================
    LOCAL STORAGE KEYS
@@ -144,7 +150,17 @@ const state = {
   lastSeenSpinId: null,
   renderedCourtKey: null,
   showAllFifoPool: false,
-  showAllCourtHistory: false
+  showAllCourtHistory: false,
+  routeRankingExpanded: false,
+
+  // Regelwahl-Popup (Batch B)
+  dismissedRuleDraftId: null,
+  ruleDraftOpenManual: false,
+  lastSeenRuleDraftId: null,
+  selectedRuleDraftOptionId: null,
+  ruleDraftInput: "",
+  renderedRuleDraftKey: null,
+
 };
 
 /* =========================================================
@@ -276,7 +292,7 @@ function getSettings() {
 
 function getActiveFifoList() {
   const raw = state.room?.fifo?.active;
-  return Array.isArray(raw) ? raw.filter(Boolean) : [];
+  return Array.isArray(raw) ? raw.filter(Boolean) : Object.values(raw || {}).filter(Boolean);
 }
 
 function getActivePlayerEntries() {
@@ -520,11 +536,15 @@ function updateOfflineBanner() {
 }
 
 function updateMiniFeedStickyOffset() {
+  const header = $(".app-header");
   const banner = $("#offline-banner");
   const miniFeed = $("#view-route .mini-feed-card");
   if (!miniFeed) return;
-  const bannerHeight = banner && !banner.classList.contains("hidden") ? banner.offsetHeight : 0;
-  miniFeed.style.top = `calc(var(--header-height) + env(safe-area-inset-top) + ${bannerHeight}px + 8px)`;
+  const headerHeight = header ? Math.ceil(header.getBoundingClientRect().height) : 58;
+  const bannerHeight = banner && !banner.classList.contains("hidden")
+    ? Math.ceil(banner.getBoundingClientRect().height)
+    : 0;
+  miniFeed.style.top = `${headerHeight + bannerHeight}px`;
 }
 
 function roomRef(subPath = "") {
@@ -689,6 +709,7 @@ function subscribeRoom(roomCode) {
 
       const holes = getSortedHoles(data);
       const activeCase = data.court?.activeCase || null;
+      const activeDraft = data.ruleDraft || null;
 
       if (!state.initialSnapshotDone) {
         for (const h of holes) {
@@ -696,6 +717,7 @@ function subscribeRoom(roomCode) {
         }
         state.lastSeenCaseId = activeCase?.caseId || null;
         state.lastSeenSpinId = activeCase?.spinId || null;
+        state.lastSeenRuleDraftId = activeDraft?.draftId || null;
         state.initialSnapshotDone = true;
       } else {
         // Neue Loch-Auswertungen
@@ -709,6 +731,16 @@ function subscribeRoom(roomCode) {
             showBanner(`Loch ${h.order}: ${h.name} ausgewertet`, txt, false);
             triggerFeedback("green");
           }
+        }
+        // Neue FIFO-Regelwahl (raumweit)
+        if (activeDraft?.draftId && activeDraft.draftId !== state.lastSeenRuleDraftId) {
+          state.lastSeenRuleDraftId = activeDraft.draftId;
+          state.dismissedRuleDraftId = null;
+          state.selectedRuleDraftOptionId = null;
+          state.ruleDraftInput = "";
+          showBanner("📜 Neue Regel wählen", `${activeDraft.chooserName || "Lochsieger"} wählt für Loch ${(Number(activeDraft.sourceHoleOrder) || 0) + 1}.`, false);
+        } else if (!activeDraft) {
+          state.lastSeenRuleDraftId = null;
         }
         // Neuer 🚨 Petzen-Alarm -> überall öffnen
         if (activeCase?.caseId && activeCase.caseId !== state.lastSeenCaseId) {
@@ -794,6 +826,7 @@ function subscribeRoom(roomCode) {
       showAppScreen();
       renderAll();
       syncCourtOverlay();
+      syncRuleDraftOverlay();
     },
     (err) => {
       console.error("Firebase Listener Fehler:", err);
@@ -842,6 +875,15 @@ function logoutLocal() {
     roomUnsub();
     roomUnsub = null;
   }
+  state.routeRankingExpanded = false;
+  state.dismissedRuleDraftId = null;
+  state.ruleDraftOpenManual = false;
+  state.lastSeenRuleDraftId = null;
+  state.selectedRuleDraftOptionId = null;
+  state.ruleDraftInput = "";
+  state.renderedRuleDraftKey = null;
+  hideRuleDraftOverlay();
+
   if (wheelFinalizeTimer) {
     clearTimeout(wheelFinalizeTimer);
     wheelFinalizeTimer = null;
@@ -1620,6 +1662,9 @@ async function checkInHole(holeId) {
   }
   triggerFeedback("gold");
   showToast(`Eingecheckt: ${h.name}`, "success");
+
+  await activateQueuedRuleIfDue(holeId);
+
 }
 
 async function lockScore(holeId, { actualSips, skipped = false }) {
@@ -1676,6 +1721,7 @@ async function lockScore(holeId, { actualSips, skipped = false }) {
   triggerFeedback("green");
   showToast(`Loch ${h.order} gespeichert`, "success");
 
+  await activateQueuedRuleIfDue(holeId);
   await evaluateHoleIfReady(holeId, false);
   return true;
 }
@@ -1708,6 +1754,10 @@ async function evaluateHoleIfReady(holeId, force = false) {
     Number.isFinite(Number(score.actualSips)) &&
     score.effectiveScore != null &&
     Number.isFinite(Number(score.effectiveScore));
+  let fallbackActivation = null;
+  let draftCreatedInfo = null;
+  let noRulesAvailable = false;
+
   const txRes = await fb.runTransaction(roomRef(), (curr) => {
     if (!curr) return curr;
     const hole = curr.holes?.[holeId];
@@ -1748,6 +1798,40 @@ async function evaluateHoleIfReady(holeId, force = false) {
     Object.keys(hole.scores).forEach((pid) => {
       if (hole.scores[pid]) hole.scores[pid].crown = winners.includes(pid);
     });
+    fallbackActivation = null;
+    draftCreatedInfo = null;
+    noRulesAvailable = false;
+
+    const maxSlots = Number(curr.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules) || 0;
+    if (maxSlots > 0) {
+      // Fallback: wartende Regel aus vorheriger Wahl zuerst aktivieren, bevor der nächste Draft entsteht
+      if (curr.queuedRule) {
+        fallbackActivation = activateQueuedRuleInRoomTx(curr, holeId, true);
+      }
+      if (!curr.ruleDraft) {
+        const { options, didResetUsedIds } = pickFifoOptions(curr, 3);
+        if (didResetUsedIds) {
+          curr.rulesState = { ...(curr.rulesState || {}), usedRuleIds: [] };
+        }
+        if (options.length > 0) {
+          const chooserId = hole.bossId || curr.meta?.hostPlayerId || null;
+          const chooserName = (chooserId && curr.players?.[chooserId]?.name) || "Host";
+          curr.ruleDraft = {
+            draftId: generateId("draft"),
+            sourceHoleId: holeId,
+            sourceHoleOrder: Number(hole.order ?? hole.number) || 0,
+            chooserId,
+            chooserName,
+            options,
+            createdAt: Date.now()
+          };
+          draftCreatedInfo = curr.ruleDraft;
+        } else {
+          noRulesAvailable = true;
+        }
+      }
+    }
+
     hole.evaluated = true;
     hole.evaluatedAt = Date.now();
     hole.winnerIds = winners;
@@ -1756,6 +1840,8 @@ async function evaluateHoleIfReady(holeId, force = false) {
 
   if (txRes.committed !== true) {
     if (txRes.snapshot.val()?.holes?.[holeId]?.evaluated) {
+
+
       await reconcileEvaluatedHole(holeId);
     }
     return;
@@ -1799,6 +1885,21 @@ async function evaluateHoleIfReady(holeId, force = false) {
   } else {
     await addFeedAfterCommit("eval", `Loch ${h.order} abgeschlossen. Handicaps weitergerückt.`, force);
   }
+  if (fallbackActivation?.activated) {
+    const replaced = fallbackActivation.evictedTitles?.length
+      ? ` (ersetzt: „${fallbackActivation.evictedTitles.join("“, „")}“)`
+      : "";
+    await addFeedAfterCommit("rule", `Neue Regel aktiv: „${fallbackActivation.title}“${replaced}.`, true);
+  }
+  if (noRulesAvailable) {
+    showToast("Keine aktiven Zusatzregeln im Pool verfügbar.", "error");
+  } else if (draftCreatedInfo) {
+    await addFeedAfterCommit(
+      "rule",
+      `Regelwahl für Loch ${(draftCreatedInfo.sourceHoleOrder || 0) + 1} gestartet (${draftCreatedInfo.chooserName} wählt).`
+    );
+  }
+
 }
 
 async function reconcileEvaluatedHole(holeId) {
@@ -1999,7 +2100,7 @@ async function adminRemovePlayerScore(holeId, targetPid) {
 }
 
 /* =========================================================
-   FIFO-REGELBOARD AKTIONEN (22er-POOL)
+   FIFO-REGELBOARD AKTIONEN
 ========================================================= */
 function buildFifoRuleInstance(def, holeId = null) {
   const activePlayers = getActivePlayerEntries().map((p) => p.id);
@@ -2036,14 +2137,14 @@ async function activateFifoRule({ manualRuleId = null, holeId = null }) {
   const current = getActiveFifoList();
   let chosenDef = null;
   if (manualRuleId) {
-    const check = canAddManualFifoRule(manualRuleId, current, maxSlots);
+    const check = canAddManualFifoRule(manualRuleId, current, maxSlots, settings, state.room?.queuedRule || null);
     if (!check.ok) {
       showToast(check.reason, "error");
       return;
     }
     chosenDef = check.rule;
   } else {
-    const res = pickNextFifoRule(current, maxSlots);
+    const res = pickNextFifoRule(current, maxSlots, settings, state.room?.queuedRule || null);
     if (res.error) {
       showToast(res.error, "error");
       return;
@@ -2056,12 +2157,11 @@ async function activateFifoRule({ manualRuleId = null, holeId = null }) {
 
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
     evictedTitle = null;
-    const list = Array.isArray(curr) ? [...curr.filter(Boolean)] : [];
+    const list = Array.isArray(curr) ? [...curr.filter(Boolean)] : Object.values(curr || {}).filter(Boolean);
     list.push(inst);
     while (list.length > maxSlots) {
       const removed = list.shift();
-      const rd = getFifoRule(removed?.ruleId);
-      if (rd) evictedTitle = rd.title;
+      evictedTitle = getFifoRuleDisplayTitle(removed);
     }
     return list;
   });
@@ -2096,7 +2196,7 @@ async function removeFifoRule(uid) {
   }
   const activeRule = getActiveFifoList().find((item) => item.uid === uid);
   if (!activeRule) return;
-  const title = getFifoRule(activeRule.ruleId)?.title || "Zusatzregel";
+  const title = getFifoRuleDisplayTitle(activeRule);
   const confirmed = await confirmAction({
     title: "Regel entfernen?",
     message: `„${title}“ wirklich aus dem aktiven Regelboard entfernen?`,
@@ -2113,9 +2213,9 @@ async function removeFifoRule(uid) {
   let removedTitle = "";
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
     removedTitle = "";
-    const list = Array.isArray(curr) ? curr.filter(Boolean) : [];
+    const list = Array.isArray(curr) ? curr.filter(Boolean) : Object.values(curr || {}).filter(Boolean);
     const target = list.find((x) => x.uid === uid);
-    if (target) removedTitle = getFifoRule(target.ruleId)?.title || "";
+    if (target) removedTitle = getFifoRuleDisplayTitle(target);
     return list.filter((x) => x.uid !== uid);
   });
   if (removedTitle) await addFeed("rule", `Regel entfernt: „${removedTitle}“.`, true);
@@ -2135,7 +2235,7 @@ async function rotateThumbMaster(uid) {
   let newMasterName = "";
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
     newMasterName = "";
-    const list = Array.isArray(curr) ? curr.map((x) => ({ ...x })) : [];
+    const list = (Array.isArray(curr) ? curr : Object.values(curr || {})).filter(Boolean).map((x) => ({ ...x }));
     const item = list.find((x) => x.uid === uid);
     if (!item) return curr;
     const idx = activeIds.indexOf(item.thumbMasterId);
@@ -2158,7 +2258,7 @@ async function rerollBuddyPairs(uid) {
   const activeIds = getActivePlayerEntries().map((p) => p.id);
   const newGroups = buildBuddyPairs(activeIds);
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
-    const list = Array.isArray(curr) ? curr.map((x) => ({ ...x })) : [];
+    const list = (Array.isArray(curr) ? curr : Object.values(curr || {})).filter(Boolean).map((x) => ({ ...x }));
     const item = list.find((x) => x.uid === uid);
     if (!item) return curr;
     item.buddyGroups = newGroups;
@@ -2178,7 +2278,7 @@ async function rerollTabuWords(uid, customWords = null) {
     : pickRandomTabuWords();
   if (words.length === 0) return false;
   await fb.runTransaction(roomRef("fifo/active"), (curr) => {
-    const list = Array.isArray(curr) ? curr.map((x) => ({ ...x })) : [];
+    const list = (Array.isArray(curr) ? curr : Object.values(curr || {})).filter(Boolean).map((x) => ({ ...x }));
     const item = list.find((x) => x.uid === uid);
     if (!item) return curr;
     item.tabuWords = words;
@@ -2350,6 +2450,8 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
   }
   let penaltyPointsAdded = 0;
   let wheelHandicapAdded = 0;
+  let cardBlockedAdded = false;
+  let blindCardPending = false;
   let handicapTargetBucket = null;
   let yellowCardSet = false;
   let yellowTriggered = Boolean(outcome.yellowTriggered);
@@ -2364,6 +2466,8 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
     failure = null;
     penaltyPointsAdded = 0;
     wheelHandicapAdded = 0;
+    cardBlockedAdded = false;
+    blindCardPending = false;
     handicapTargetBucket = null;
     yellowCardSet = false;
     yellowTriggered = Boolean(outcome.yellowTriggered);
@@ -2405,6 +2509,12 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
       appliedSummary = nextW < 1
         ? "⛳ Handicap +1 eingetragen (gilt ab dem nächsten Loch)."
         : "⛳ Nächstes Loch schon belegt — Handicap +1 auf übernächstes Loch verschoben!";
+    } else if (outcome.type === "blind_card") {
+      blindCardPending = true;
+      appliedSummary = "Blinde Karte weg: Betroffener wählt blind links oder rechts und legt die Karte auf die Bank (nicht zum Petzer). Bei 0 Handkarten kann der Betroffene oder Admin einmalig +1 Strafpunkt eintragen.";
+    } else if (outcome.type === "card_block") {
+      cardBlockedAdded = true;
+      appliedSummary = "🔒 Karten-Sperre fürs nächste Loch: Dort darf keine aktive Handkarte gespielt werden.";
     }
 
     const player = { ...accused };
@@ -2421,6 +2531,15 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
       handicapTargetBucket = bucketUpdate.targetBucket;
       Object.assign(player, bucketUpdate.player);
     }
+    if (cardBlockedAdded) {
+      const pending = { ...(player.pendingNextHole || {}) };
+      const blockedIds = Array.isArray(pending.cardBlockedHistoryIds)
+        ? pending.cardBlockedHistoryIds
+        : [];
+      pending.cardBlocked = true;
+      pending.cardBlockedHistoryIds = [...new Set([...blockedIds, historyId])];
+      player.pendingNextHole = pending;
+    }
 
     const resolvedCase = {
       ...currCase,
@@ -2434,6 +2553,10 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
       penaltyPointsAdded,
       wheelHandicapAdded,
       handicapTargetBucket,
+      cardBlockedAdded,
+      blindCardPending,
+      blindCardFallbackApplied: false,
+      blindCardPenaltyUndone: false,
       yellowCardSet,
       yellowCardCleared: Boolean(outcome.yellowCardCleared),
       resolvedBy: resolvedByName,
@@ -2457,6 +2580,10 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
       penaltyPointsAdded,
       wheelHandicapAdded,
       handicapTargetBucket,
+      cardBlockedAdded,
+      blindCardPending,
+      blindCardFallbackApplied: false,
+      blindCardPenaltyUndone: false,
       yellowCardSet,
       yellowCardCleared: Boolean(outcome.yellowCardCleared),
       ruleKey: currCase.ruleKey || null,
@@ -2479,6 +2606,62 @@ async function applyCourtOutcome({ expectedStatus, expectedSpinId = null, expect
 
   await addFeedAfterCommit("court", `${outcome.emoji || "⚖️"} Gericht (${accused.name}): ${outcome.label} — ${appliedSummary}`);
   triggerFeedback(penaltyPointsAdded > 0 ? "danger" : outcome.type === "free" ? "green" : "gold");
+  return true;
+}
+
+async function applyBlindCardFallbackPenalty(historyId, targetPid, expectedCaseId) {
+  if (!state.isHost && effectivePlayerId() !== targetPid && state.playerId !== targetPid) {
+    showToast("Nur der betroffene Spieler oder ein Admin darf den +1-Eintrag setzen.", "error");
+    return false;
+  }
+
+  let failure = null;
+  const tx = await fb.runTransaction(roomRef(), (room) => {
+    if (!room) return room;
+    failure = null;
+    const history = room.court?.history?.[historyId];
+    const activeCase = room.court?.activeCase;
+    const player = room.players?.[targetPid];
+    if (!history?.blindCardPending || history.resolutionType !== "wheel" ||
+        !activeCase || activeCase.caseId !== expectedCaseId || activeCase.historyId !== historyId) {
+      failure = "stale";
+      return;
+    }
+    if (history.undone) {
+      failure = "undone";
+      return;
+    }
+    if (history.blindCardFallbackApplied) {
+      failure = "duplicate";
+      return;
+    }
+    if (!player || player.removed) {
+      failure = "player";
+      return;
+    }
+
+    history.penaltyPointsAdded = (Number(history.penaltyPointsAdded) || 0) + 1;
+    history.blindCardFallbackApplied = true;
+    history.appliedSummary = `${history.appliedSummary || ""} Keine Handkarten: +1 Strafpunkt eingetragen.`.trim();
+    player.penaltiesTotal = (Number(player.penaltiesTotal) || 0) + 1;
+    activeCase.blindCardFallbackApplied = true;
+    activeCase.blindCardPenaltyUndone = false;
+    activeCase.appliedSummary = history.appliedSummary;
+    return room;
+  });
+
+  if (!tx.committed) {
+    showToast(failure === "duplicate"
+      ? "Der +1-Eintrag wurde bereits verbucht."
+      : failure === "undone"
+        ? "Ein widerrufener Fall kann keinen +1-Eintrag erhalten."
+        : failure === "player"
+          ? "Der betroffene Spieler ist nicht mehr verfügbar."
+          : "Der Gerichts-Fall hat sich geändert. Bitte erneut laden.", "error");
+    return false;
+  }
+  await addFeedAfterCommit("court", `+1 Strafpunkt für ${state.room?.players?.[targetPid]?.name || "Spieler"} (keine Handkarte bei „Blinde Karte weg“).`, true, { playerId: targetPid });
+  showToast("+1 Strafpunkt eingetragen", "success");
   return true;
 }
 
@@ -2677,6 +2860,39 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
         updatedEntry.redoBucket = bucketUpdate.targetBucket;
       }
     }
+
+    if (current.cardBlockedAdded) {
+      const blockBuckets = ["activeThisHole", "pendingNextHole"];
+      if (shouldUndo) {
+        let removedFrom = null;
+        for (const bName of blockBuckets) {
+          const b = { ...(nextPlayer[bName] || {}) };
+          const ids = Array.isArray(b.cardBlockedHistoryIds) ? b.cardBlockedHistoryIds : [];
+          if (ids.includes(historyId)) {
+            const nextIds = ids.filter((id) => id !== historyId);
+            b.cardBlockedHistoryIds = nextIds;
+            b.cardBlocked = nextIds.length > 0;
+            nextPlayer[bName] = b;
+            removedFrom = bName;
+          }
+        }
+        updatedEntry.undoCardBlockedBucket = removedFrom;
+      } else {
+        const targetB = blockBuckets.includes(current.undoCardBlockedBucket)
+          ? current.undoCardBlockedBucket
+          : "pendingNextHole";
+        const b = { ...(nextPlayer[targetB] || {}) };
+        const ids = Array.isArray(b.cardBlockedHistoryIds) ? b.cardBlockedHistoryIds : [];
+        b.cardBlockedHistoryIds = [...new Set([...ids, historyId])];
+        b.cardBlocked = true;
+        nextPlayer[targetB] = b;
+      }
+    }
+
+    if (room.court?.activeCase?.historyId === historyId) {
+      room.court.activeCase.blindCardPenaltyUndone = shouldUndo;
+    }
+
     if (shouldUndo && handicap > 0 && !foundBucket && !scoreRefs.length) {
       missingHandicapReference = true;
     }
@@ -2704,6 +2920,246 @@ async function applyHistoryUndoState(historyId, shouldUndo, { skipConfirm = fals
       "success"
     );
   }
+  return true;
+}
+
+async function pickRuleDraft(draftId, optionId, rawInput = "") {
+  const visibleDraft = state.room?.ruleDraft;
+  if (!visibleDraft || visibleDraft.draftId !== draftId) return false;
+
+  const canChoose = state.isHost ||
+    state.playerId === visibleDraft.chooserId ||
+    effectivePlayerId() === visibleDraft.chooserId;
+  if (!canChoose) {
+    showToast("Nur der Lochsieger oder ein Admin darf hier wählen.", "error");
+    return false;
+  }
+
+  const chosenOption = (visibleDraft.options || []).find((o) => o.id === optionId);
+  if (!chosenOption) return false;
+
+  const needsText = Boolean(chosenOption.needsInput || chosenOption.isCustom || chosenOption.special === "tabu");
+  const cleanText = String(rawInput || "").trim();
+  let parsedTabuWords = null;
+
+  if (needsText) {
+    if (!cleanText) {
+      showToast(chosenOption.special === "tabu" ? "Bitte 1–4 Tabu-Wörter eingeben." : "Bitte gib deinen Regeltext ein.", "error");
+      return false;
+    }
+    const maxLen = chosenOption.special === "tabu" ? 60 : 120;
+    if (cleanText.length > maxLen) {
+      showToast(`Text zu lang (max. ${maxLen} Zeichen).`, "error");
+      return false;
+    }
+    if (chosenOption.special === "tabu") {
+      parsedTabuWords = cleanText.split(",").map((w) => w.trim()).filter(Boolean).slice(0, 4);
+      if (parsedTabuWords.length === 0) {
+        showToast("Bitte mindestens ein Tabu-Wort eingeben.", "error");
+        return false;
+      }
+    }
+    if (isCustomRuleTextActive(state.room, chosenOption.id, cleanText)) {
+      showToast("Exakt dieser Regel-/Tabu-Text ist bereits aktiv oder wartet.", "error");
+      return false;
+    }
+  }
+
+  let failReason = null;
+  let queuedSnapshot = null;
+
+  const tx = await fb.runTransaction(roomRef(), (curr) => {
+    if (!curr) return curr;
+    failReason = null;
+    queuedSnapshot = null;
+
+    const draft = curr.ruleDraft;
+    if (!draft || draft.draftId !== draftId) {
+      failReason = "stale";
+      return;
+    }
+    const txCanChoose = state.isHost ||
+      state.playerId === draft.chooserId ||
+      effectivePlayerId() === draft.chooserId;
+    if (!txCanChoose) {
+      failReason = "permission";
+      return;
+    }
+    if ((Number(curr.settings?.fifoMaxRules) || 0) <= 0) {
+      curr.ruleDraft = null;
+      failReason = "disabled_system";
+      return curr;
+    }
+    const opt = (draft.options || []).find((o) => o.id === optionId);
+    if (!opt) {
+      failReason = "missing";
+      return;
+    }
+    if (!isRuleEnabled(curr.settings, opt.id)) {
+      failReason = "disabled_rule";
+      return;
+    }
+    if (needsText && isCustomRuleTextActive(curr, opt.id, cleanText)) {
+      failReason = "dup_text";
+      return;
+    }
+
+    const activeRaw = curr.fifo?.active || [];
+    const activeList = Array.isArray(activeRaw) ? activeRaw.filter(Boolean) : Object.values(activeRaw).filter(Boolean);
+    if (activeList.some((r) => r.ruleId === opt.id) || curr.queuedRule?.ruleId === opt.id) {
+      failReason = "already_active";
+      return;
+    }
+
+    const pickerName = curr.players?.[state.playerId]?.name || "Spieler";
+    const queued = {
+      uid: generateId("qrule"),
+      ruleId: opt.id,
+      title: opt.title,
+      short: opt.short || "",
+      detail: opt.detail || "",
+      isCustom: Boolean(opt.isCustom),
+      needsInput: Boolean(opt.needsInput),
+      special: opt.special || null,
+      customText: needsText ? (parsedTabuWords ? parsedTabuWords.join(", ") : cleanText) : null,
+      tabuWords: parsedTabuWords || null,
+      activateAfterHoleOrder: Number(draft.sourceHoleOrder) || 0,
+      pickedById: state.playerId,
+      pickedByName: pickerName,
+      createdAt: Date.now()
+    };
+    curr.queuedRule = queued;
+    queuedSnapshot = queued;
+
+    if (!opt.repeatable) {
+      const prevUsed = Array.isArray(curr.rulesState?.usedRuleIds)
+        ? curr.rulesState.usedRuleIds
+        : Object.values(curr.rulesState?.usedRuleIds || {});
+      curr.rulesState = {
+        ...(curr.rulesState || {}),
+        usedRuleIds: [...new Set([...prevUsed, opt.id])]
+      };
+    }
+
+    curr.ruleDraft = null;
+    return curr;
+  });
+
+  if (!tx.committed || !queuedSnapshot) {
+    const msgs = {
+      stale: "Diese Regelwahl wurde bereits abgeschlossen.",
+      permission: "Nur der Lochsieger oder ein Admin darf hier wählen.",
+      disabled_rule: "Diese Regel wurde inzwischen deaktiviert.",
+      dup_text: "Exakt dieser Text ist bereits aktiv oder wartet.",
+      already_active: "Diese Regel ist bereits aktiv oder wartet."
+    };
+    showToast(msgs[failReason] || "Regelwahl konnte nicht gespeichert werden.", "error");
+    return false;
+  }
+
+  state.selectedRuleDraftOptionId = null;
+  state.ruleDraftInput = "";
+  state.ruleDraftOpenManual = false;
+  state.dismissedRuleDraftId = null;
+  state.renderedRuleDraftKey = null;
+  hideRuleDraftOverlay();
+
+  const nextOrder = (queuedSnapshot.activateAfterHoleOrder || 0) + 1;
+  const label = getFifoRuleDisplayTitle(queuedSnapshot);
+  await addFeedAfterCommit("rule", `${queuedSnapshot.pickedByName} hat für Loch ${nextOrder} gewählt: „${label}“ (wartet auf Check-in).`);
+  showToast(`Wartet auf Loch ${nextOrder}: ${label}`, "success");
+  return true;
+}
+
+function buildFifoRuleInstanceFromRoom(room, source, holeId = null) {
+  const activePlayerIds = Object.entries(room?.players || {})
+    .filter(([, p]) => p && !p.removed && !p.paused)
+    .map(([id]) => id);
+  const ruleId = source.ruleId || source.id;
+  const def = getFifoRule(ruleId);
+  const inst = {
+    uid: generateId("fifo"),
+    ruleId,
+    addedAt: Date.now(),
+    holeId: holeId || null,
+    activatedBy: source.pickedByName || room?.players?.[state.playerId]?.name || "Host"
+  };
+
+  if (source.customText) inst.customText = String(source.customText).trim();
+  if (def?.special === "tabu") {
+    inst.tabuWords = Array.isArray(source.tabuWords) && source.tabuWords.length > 0
+      ? source.tabuWords.slice(0, 4)
+      : pickRandomTabuWords();
+  } else if (def?.special === "thumb") {
+    inst.thumbMasterId = cryptoPick(activePlayerIds) || state.playerId || null;
+  } else if (def?.special === "buddies") {
+    inst.buddyGroups = buildBuddyPairs(activePlayerIds);
+  }
+  return inst;
+}
+
+function activateQueuedRuleInRoomTx(curr, triggerHoleId = null, forceNow = false) {
+  const queued = curr?.queuedRule;
+  if (!queued) return null;
+
+  const maxSlots = Number(curr.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules) || 0;
+  if (maxSlots <= 0) {
+    curr.queuedRule = null;
+    return { cancelled: true, title: getFifoRuleDisplayTitle(queued) };
+  }
+
+  const triggerHole = triggerHoleId ? curr.holes?.[triggerHoleId] : null;
+  const triggerOrder = Number(triggerHole?.order ?? triggerHole?.number) || 0;
+  const waitAfter = Number(queued.activateAfterHoleOrder) || 0;
+  if (!forceNow && triggerOrder <= waitAfter) return null;
+
+  const activeRaw = curr.fifo?.active || [];
+  const list = Array.isArray(activeRaw) ? [...activeRaw.filter(Boolean)] : Object.values(activeRaw).filter(Boolean);
+  const inst = buildFifoRuleInstanceFromRoom(curr, queued, triggerHoleId);
+  list.push(inst);
+
+  const evictedTitles = [];
+  while (list.length > maxSlots) {
+    const removed = list.shift();
+    evictedTitles.push(getFifoRuleDisplayTitle(removed));
+  }
+
+  curr.fifo = { ...(curr.fifo || {}), active: list };
+  curr.queuedRule = null;
+
+  return {
+    activated: true,
+    title: getFifoRuleDisplayTitle(inst),
+    holeOrder: triggerOrder || waitAfter + 1,
+    evictedTitles
+  };
+}
+
+async function activateQueuedRuleIfDue(triggerHoleId, { forceNow = false } = {}) {
+  if (!state.room?.queuedRule && !forceNow) return false;
+  let resultInfo = null;
+  const tx = await fb.runTransaction(roomRef(), (curr) => {
+    if (!curr) return curr;
+    resultInfo = activateQueuedRuleInRoomTx(curr, triggerHoleId, forceNow);
+    if (!resultInfo) return;
+    return curr;
+  });
+  if (!tx.committed || !resultInfo) return false;
+
+  if (resultInfo.cancelled) {
+    showToast(`Wartende Regel „${resultInfo.title}“ entfernt (Regeln deaktiviert).`);
+    return true;
+  }
+  const replaced = resultInfo.evictedTitles?.length
+    ? ` (ersetzt älteste Regel: „${resultInfo.evictedTitles.join("“, „")}“)`
+    : "";
+  const msg = forceNow
+    ? `Neue Regel sofort aktiviert: „${resultInfo.title}“${replaced}.`
+    : `Neue Regel aktiv ab Loch ${resultInfo.holeOrder}: „${resultInfo.title}“${replaced}.`;
+  await addFeedAfterCommit("rule", msg, forceNow);
+  showBanner("📜 Neue Zusatzregel aktiv", `${resultInfo.title}${replaced}`, false);
+  triggerFeedback("gold");
+  showToast(msg, "success");
   return true;
 }
 
@@ -3009,6 +3465,8 @@ function hideCourtOverlay() {
   root.setAttribute("aria-hidden", "true");
   root.innerHTML = "";
   state.renderedCourtKey = null;
+  syncRuleDraftOverlay();
+
 }
 
 function syncCourtOverlay() {
@@ -3020,6 +3478,8 @@ function syncCourtOverlay() {
   if (activeCase && !hasValidCase) {
     console.warn("Ungültiges court/activeCase ignoriert:", activeCase);
     state.courtOpenManual = false;
+  syncRuleDraftOverlay();
+
     hideCourtOverlay();
     return;
   }
@@ -3122,7 +3582,8 @@ function syncCourtOverlay() {
   root.classList.remove("hidden");
   root.setAttribute("aria-hidden", "false");
 
-  const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}|${activeCase.status === "spinning" ? "" : `${Boolean(accused?.yellowCard)}|${settings.petzMode}`}`;
+  const histEntry = activeCase.historyId ? state.room?.court?.history?.[activeCase.historyId] : null;
+  const key = `${activeCase.caseId}|${activeCase.status}|${activeCase.spinId || ""}|${activeCase.status === "spinning" ? "" : `${Boolean(accused?.yellowCard)}|${settings.petzMode}|${Boolean(histEntry?.blindCardFallbackApplied)}|${Boolean(histEntry?.undone)}`}`;
 
   if (clapperResetTimer) {
     clearTimeout(clapperResetTimer);
@@ -3138,6 +3599,22 @@ function syncCourtOverlay() {
 
   if (activeCase.status === "pending") {
     const wheelAllowed = settings.petzMode !== "direct_only";
+    const wheelGroups = new Map();
+    WHEEL_SLICES.forEach((slice) => {
+      const groupKey = slice.type === "points" ? `${slice.type}:${slice.value}` : slice.type;
+      const groupLabel = slice.type === "points"
+        ? `+${slice.value} Strafpunkt${slice.value === 1 ? "" : "e"}`
+        : slice.type === "stamperl"
+          ? "1 Stamperl"
+          : slice.label;
+      const group = wheelGroups.get(groupKey) || { label: groupLabel, count: 0 };
+      group.count += 1;
+      wheelGroups.set(groupKey, group);
+    });
+    const wheelOddsHtml = [...wheelGroups.values()].map((group) => {
+      const percentage = (group.count / WHEEL_SLICES.length * 100).toLocaleString("de-DE", { maximumFractionDigits: 1 });
+      return `<span>${group.count}/${WHEEL_SLICES.length} · ${percentage}% ${escapeHtml(group.label)}</span>`;
+    }).join("");
     const directBtns = DIRECT_PENALTIES.map(
       (d) => `<button type="button" class="btn ${d.cls} btn-sm" data-action="court-direct" data-direct-id="${d.id}">${d.emoji} ${escapeHtml(d.label)}</button>`
     ).join("");
@@ -3160,6 +3637,9 @@ function syncCourtOverlay() {
               <div class="wheel-pointer wheel-pointer-live"></div>
               <div class="wheel-rotator wheel-rotator-live">${buildWheelSvg()}</div>
               <div class="wheel-hub">⚖️</div>
+            </div>
+            <div class="wheel-odds-grid text-xs dim">
+              ${wheelOddsHtml}
             </div>
             ${canSpin
               ? `<button type="button" class="btn btn-gold btn-block" data-action="court-spin">
@@ -3260,6 +3740,13 @@ function syncCourtOverlay() {
     return;
   }
 
+  const canApplyBlindFallback = Boolean(
+    histEntry?.blindCardPending &&
+    !histEntry?.blindCardFallbackApplied &&
+    !histEntry?.undone &&
+    (state.isHost || effectivePlayerId() === activeCase.accusedId || state.playerId === activeCase.accusedId)
+  );
+
   if (activeCase.status === "resolved") {
     const isDanger = (activeCase.penaltyPointsAdded || 0) > 0 || activeCase.yellowTriggered;
     const isGood = activeCase.sliceId === "freispruch" || activeCase.sliceId === "d_free";
@@ -3276,6 +3763,15 @@ function syncCourtOverlay() {
             <div class="card-title mt-2" style="font-size:20px;">${escapeHtml(activeCase.label)}</div>
             <p class="text-sm muted mt-2">${escapeHtml(activeCase.appliedSummary)}</p>
           </div>
+          ${canApplyBlindFallback
+            ? `<button type="button" class="btn btn-danger btn-block mt-2"
+                       data-action="blind-card-no-card"
+                       data-history-id="${escapeHtml(String(activeCase.historyId))}"
+                       data-player-id="${escapeHtml(String(activeCase.accusedId))}"
+                       data-case-id="${escapeHtml(String(activeCase.caseId))}">
+                 0 Handkarten → +1 Strafpunkt
+               </button>`
+            : ""}
           <div class="text-xs dim" style="text-align:center;">Grund: ${escapeHtml(activeCase.reason)} · Entschieden von ${escapeHtml(activeCase.resolvedBy || "?")}</div>
         </div>
         <div class="modal-footer">
@@ -3285,6 +3781,121 @@ function syncCourtOverlay() {
       </div>
     `;
   }
+}
+
+function hideRuleDraftOverlay() {
+  const root = $("#rule-draft-root");
+  if (!root) return;
+  root.classList.add("hidden");
+  root.setAttribute("aria-hidden", "true");
+  root.innerHTML = "";
+  state.renderedRuleDraftKey = null;
+}
+
+function isCourtOverlayBlocking() {
+  const activeCase = state.room?.court?.activeCase;
+  if (!activeCase || !["pending", "spinning", "resolved"].includes(activeCase.status)) return false;
+  return state.dismissedCaseId !== activeCase.caseId || state.courtOpenManual;
+}
+
+function syncRuleDraftOverlay() {
+  const root = $("#rule-draft-root");
+  if (!root) return;
+  const settings = getSettings();
+  const draft = state.room?.ruleDraft || null;
+
+  if (!draft || settings.fifoMaxRules <= 0 || isCourtOverlayBlocking()) {
+    hideRuleDraftOverlay();
+    return;
+  }
+
+  const dismissed = state.dismissedRuleDraftId === draft.draftId && !state.ruleDraftOpenManual;
+  if (dismissed) {
+    hideRuleDraftOverlay();
+    return;
+  }
+
+  const canChoose = state.isHost ||
+    state.playerId === draft.chooserId ||
+    effectivePlayerId() === draft.chooserId;
+  const nextOrder = (Number(draft.sourceHoleOrder) || 0) + 1;
+  const selectedOpt = (draft.options || []).find((o) => o.id === state.selectedRuleDraftOptionId) || null;
+  const needsText = Boolean(selectedOpt && (selectedOpt.needsInput || selectedOpt.isCustom || selectedOpt.special === "tabu"));
+  const key = `${draft.draftId}|${canChoose}|${state.selectedRuleDraftOptionId || ""}`;
+
+  root.classList.remove("hidden");
+  root.setAttribute("aria-hidden", "false");
+  if (state.renderedRuleDraftKey === key) return;
+  state.renderedRuleDraftKey = key;
+
+  const optionsHtml = (draft.options || []).map((opt) => {
+    const isSel = opt.id === state.selectedRuleDraftOptionId;
+    const isCustomLike = Boolean(opt.needsInput || opt.isCustom || opt.special === "tabu");
+    if (canChoose) {
+      return `
+        <button type="button" class="rule-draft-option ${isSel ? "is-selected" : ""}"
+                data-action="select-rule-draft-option"
+                data-option-id="${escapeHtml(String(opt.id))}">
+          <div class="row-between">
+            <strong>${escapeHtml(opt.title)}</strong>
+            ${isCustomLike ? `<span class="badge badge-gold">Text nötig</span>` : opt.isLanguage ? `<span class="rule-cat-pill is-lang">Sprache</span>` : `<span class="rule-cat-pill">${escapeHtml(getFifoCategoryLabel(opt.category))}</span>`}
+          </div>
+          <span class="text-xs muted">${escapeHtml(opt.short || "")}</span>
+        </button>
+      `;
+    }
+    return `
+      <div class="rule-draft-option is-readonly">
+        <div class="row-between">
+          <strong>${escapeHtml(opt.title)}</strong>
+          <span class="rule-cat-pill">${escapeHtml(getFifoCategoryLabel(opt.category))}</span>
+        </div>
+        <span class="text-xs muted">${escapeHtml(opt.short || "")}</span>
+      </div>
+    `;
+  }).join("");
+
+  const customInputHtml = canChoose && needsText
+    ? `<div class="card" style="padding:11px;border-color:var(--border-gold);">
+         <label class="field-label" for="rule-draft-input">
+           ${selectedOpt.special === "tabu" ? "1–4 Tabu-Wörter (mit Komma trennen)" : "Eigene Regel eingeben"}
+         </label>
+         <input id="rule-draft-input" class="input mt-1" type="text"
+                maxlength="${selectedOpt.special === "tabu" ? "60" : "120"}"
+                value="${escapeHtml(state.ruleDraftInput || "")}"
+                placeholder="${selectedOpt.special === "tabu" ? "z. B. Bier, Trinken, Glas" : "z. B. Nur mit ausgestrecktem Arm trinken"}" />
+         <button type="button" class="btn btn-gold btn-block mt-2"
+                 data-action="confirm-rule-draft"
+                 data-draft-id="${escapeHtml(String(draft.draftId))}"
+                 data-option-id="${escapeHtml(String(selectedOpt.id))}">Übernehmen</button>
+       </div>`
+    : "";
+
+  root.innerHTML = `
+    <div class="modal-backdrop" data-action="dismiss-rule-draft"></div>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-label="Zusatzregel wählen">
+      <div class="modal-header">
+        <h3 class="modal-title text-gold">📜 Regel für Loch ${escapeHtml(String(nextOrder))}</h3>
+        <button type="button" class="icon-btn" data-action="dismiss-rule-draft" aria-label="Ausblenden">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="text-xs muted">
+          ${canChoose
+            ? `Wähle 1 von ${(draft.options || []).length} Regeln. Sie aktiviert sich beim ersten Check-in an Loch ${escapeHtml(String(nextOrder))}.`
+            : `${escapeHtml(draft.chooserName || "Lochsieger")} (Lochsieger) wählt eine Regel für Loch ${escapeHtml(String(nextOrder))}…`}
+        </p>
+        <div class="stack-sm">${optionsHtml}</div>
+        ${customInputHtml}
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-action="dismiss-rule-draft">Ausblenden</button>
+      </div>
+    </div>
+  `;
+
+  $("#rule-draft-input", root)?.addEventListener("input", (ev) => {
+    state.ruleDraftInput = ev.target.value;
+  });
 }
 
 /* =========================================================
@@ -3457,21 +4068,48 @@ function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
   if (focusedFilter) $(`[data-action='set-feed-filter'][data-filter='${focusedFilter}']`)?.focus();
 }
    function openDrinkInfoModal(focusCategory = null) {
-  const rows = DRINK_ORDER.map((key) => {
+     const drinkRows = DRINK_ORDER.map((key) => {
     const d = DRINK_CATEGORIES[key];
     const exScore = isShotHole(key, d.par) ? 0 : Math.max(-3, 1 - d.par);
     const maxSips = calcMaxCountedSips(d.par, d.deckel);
     const skip = calcSkipScore(d.deckel);
     const highlight = focusCategory === key ? ` style="background:rgba(212,175,55,0.1);"` : "";
-    return `<tr${highlight}>
+       return {
+         key,
+         label: d.label,
+         examples: d.examples,
+         par: key === "custom" ? "frei" : d.par,
+         exScore: formatScore(exScore),
+         deckel: `+${d.deckel}`,
+         maxSips,
+         skip: `+${skip}`,
+         highlight,
+         rowHtml: `<tr${highlight}>
       <td><strong>${escapeHtml(d.label)}</strong><div class="text-xs dim">${escapeHtml(d.examples)}</div></td>
       <td class="num">${key === "custom" ? "frei" : d.par}</td>
       <td class="num text-good">${formatScore(exScore)}</td>
       <td class="num text-bad">+${d.deckel}</td>
       <td class="num">${maxSips}</td>
       <td class="num text-bad">+${skip}</td>
-    </tr>`;
-  }).join("");
+       </tr>`
+       };
+     });
+     const rows = drinkRows.map((row) => row.rowHtml).join("");
+     const categoryCards = drinkRows.map((row) => `
+       <article class="drink-category-card"${row.highlight}>
+         <div class="drink-category-card-heading">
+           <strong>${escapeHtml(row.label)}</strong>
+           <span class="text-xs dim">${escapeHtml(row.examples)}</span>
+         </div>
+         <div class="drink-category-card-stats">
+           <div><span>Par</span><strong>${escapeHtml(String(row.par))}</strong></div>
+           <div><span>Ex</span><strong class="text-good">${escapeHtml(String(row.exScore))}</strong></div>
+           <div><span>Deckel</span><strong class="text-bad">${escapeHtml(String(row.deckel))}</strong></div>
+           <div><span>Max</span><strong>${escapeHtml(String(row.maxSips))}</strong></div>
+           <div><span>Skip</span><strong class="text-bad">${escapeHtml(String(row.skip))}</strong></div>
+         </div>
+       </article>
+     `).join("");
 
   let detailHtml = "";
   if (focusCategory && DRINK_CATEGORIES[focusCategory]) {
@@ -3488,8 +4126,8 @@ function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
     detailHtml = `
       <div class="mt-2">
         <div class="section-label mb-2">Einzelwerte: ${escapeHtml(d.label)} (Par ${d.par}, Deckel +${d.deckel})</div>
-        <div class="table-scroll">
-          <table class="info-table">
+        <div class="table-scroll drink-breakdown-table-wrap">
+          <table class="info-table drink-breakdown-table">
             <thead><tr><th>Schlücke</th><th class="num">Punkte</th><th>Hinweis</th></tr></thead>
             <tbody>${sipRows}
               <tr><td><strong>Skip / Aufgeben</strong></td><td class="num text-bad"><strong>+${calcSkipScore(d.deckel)}</strong></td><td class="text-xs muted">Ersetzt Loch-Score</td></tr>
@@ -3504,7 +4142,7 @@ function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
     title: "Getränke- & Punktetabelle",
     bodyHtml: `
       <p class="text-sm muted">Alkoholfrei nutzt identische Glasgrößen, Par-Werte, Ex-Regeln und Deckel. Hole-in-One ist immer bei <strong>−3</strong> gedeckelt (kein Ex-Bonus bei Shots).</p>
-      <div class="table-scroll">
+      <div class="table-scroll drink-category-table-wrap">
         <table class="info-table">
           <thead>
             <tr><th>Kategorie</th><th class="num">Par</th><th class="num">Ex (1)</th><th class="num">Deckel</th><th class="num">Max.</th><th class="num">Skip</th></tr>
@@ -3512,6 +4150,7 @@ function refreshLiveFeedModalIfOpen(forceScrollBottom = false) {
           <tbody>${rows}</tbody>
         </table>
       </div>
+      <div class="drink-category-cards">${categoryCards}</div>
       ${detailHtml}
     `,
     footerHtml: `<button type="button" class="btn btn-secondary" data-action="close-modal">Schließen</button>`
@@ -3858,7 +4497,7 @@ function openTabuEditModal(uid, currentWords = []) {
     bodyHtml: `
       <div class="field">
         <label for="tabu-input">3–4 Wörter (mit Komma trennen)</label>
-        <input id="tabu-input" class="input" type="text" value="${escapeHtml(currentWords.join(", "))}" placeholder="z. B. Bier, Trinken, Glas, Prost" />
+        <input id="tabu-input" class="input" type="text" value="${escapeHtml(currentWords.join(", "))}" placeholder="z. B. Bier, Trinken, Glas, Wuff, Blubb" />
       </div>
       <div class="section-label">Schnell-Sets</div>
       <div class="stack-sm">
@@ -4011,6 +4650,55 @@ function renderPlayerBadges(p) {
   return badges.length ? `<div class="badge-row">${badges.join("")}</div>` : "";
 }
 
+function buildMiniRankingCard() {
+  const standings = computeStandings(state.room);
+  if (!standings.length) return "";
+  const pid = effectivePlayerId();
+  const expanded = Boolean(state.routeRankingExpanded);
+  const top3 = standings.slice(0, 3);
+  const meInTop3 = top3.some((r) => r.id === pid);
+  const meRow = standings.find((r) => r.id === pid) || null;
+  const visibleRows = expanded ? standings : top3;
+
+  const renderRow = (row) => {
+    const scoreCls = row.totalScore < 0 ? "text-good" : row.totalScore > 0 ? "text-bad" : "";
+    const metaParts = [];
+    if ((row.crowns || 0) > 0) metaParts.push(`👑 ${row.crowns}`);
+    if (expanded) {
+      if ((row.penaltiesTotal || 0) > 0) metaParts.push(`Strafen +${row.penaltiesTotal}`);
+      if ((row.holeInOnes || 0) > 0) metaParts.push(`HIO ${row.holeInOnes}`);
+      if (row.paused) metaParts.push("Pausiert");
+    }
+    const rowAttrs = expanded
+      ? `data-action="open-score-breakdown" data-player-id="${escapeHtml(String(row.id))}" role="button" tabindex="0" aria-label="Einzelrechnung von ${escapeHtml(row.name)} öffnen"`
+      : "";
+    return `
+      <div class="mini-rank-row ${row.id === pid ? "is-me" : ""} ${row.rank === 1 ? "is-first" : ""}" ${rowAttrs}>
+        <div class="mini-rank-pos">${row.rank ?? "–"}</div>
+        <div class="mini-rank-main">
+          <div class="mini-rank-name">${escapeHtml(row.name)}${row.id === pid ? ` <span class="text-xs text-gold">(du)</span>` : ""}${!expanded && (row.crowns || 0) > 0 ? ` <span class="text-xs">👑</span>` : ""}</div>
+          ${metaParts.length ? `<div class="mini-rank-meta">${metaParts.map((m) => `<span>${escapeHtml(m)}</span>`).join("")}</div>` : ""}
+        </div>
+        <div class="mini-rank-score ${scoreCls}">${escapeHtml(formatScore(row.totalScore))}</div>
+      </div>
+    `;
+  };
+
+  return `
+    <div class="card mini-ranking-card">
+      <button type="button" class="mini-ranking-header" data-action="toggle-route-ranking" aria-expanded="${expanded ? "true" : "false"}">
+        <span class="section-label" style="padding:0;color:var(--gold-bright);">Live-Rangliste · ${expanded ? `Alle (${standings.length})` : "Top 3"}</span>
+        <span class="text-xs muted">${expanded ? "Einklappen ▲" : "Aufklappen ▼"}</span>
+      </button>
+      <div class="mini-ranking-list">
+        ${visibleRows.map(renderRow).join("")}
+        ${!expanded && !meInTop3 && meRow ? `<div class="mini-rank-sep">…</div>${renderRow(meRow)}` : ""}
+        ${expanded ? `<button type="button" class="btn btn-secondary btn-sm btn-block mt-1" data-action="goto-scorecard">Zur Scorecard →</button>` : ""}
+      </div>
+    </div>
+  `;
+}
+
 function renderRouteTab() {
   const root = $("#view-route");
   if (mapSearchComposing && document.activeElement?.id !== "map-search-input") {
@@ -4093,6 +4781,27 @@ function renderRouteTab() {
        </div>`
     : "";
 
+  const draft = state.room?.ruleDraft || null;
+  const ruleDraftBanner = draft && settings.fifoMaxRules > 0
+    ? `<button type="button" class="rule-draft-banner" data-action="open-rule-draft">
+         <div>
+           <div class="text-xs text-gold" style="font-weight:700;">📜 REGELWAHL OFFEN (Loch ${(Number(draft.sourceHoleOrder) || 0) + 1})</div>
+           <div class="text-xs muted">${escapeHtml(draft.chooserName || "Lochsieger")} wählt eine Zusatzregel…</div>
+         </div>
+         <span class="btn btn-gold btn-sm">Öffnen</span>
+       </button>`
+    : "";
+
+  const queued = state.room?.queuedRule || null;
+  const queuedRuleBanner = queued && settings.fifoMaxRules > 0
+    ? `<div class="queued-rule-box">
+         <div class="row-between">
+           <span>⏳ <strong>Wartet auf Loch ${escapeHtml(String((Number(queued.activateAfterHoleOrder) || 0) + 1))}:</strong> ${escapeHtml(getFifoRuleDisplayTitle(queued))}</span>
+           ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="activate-queued-now">Jetzt aktivieren</button>` : ""}
+         </div>
+       </div>`
+    : "";
+
   // Kompakte Anzeige aktiver FIFO-Regeln direkt im Blick
   const miniRulesBar = activeFifo.length > 0
     ? `<div class="card" style="padding:11px 13px;border-color:var(--border-gold);cursor:pointer;" data-action="goto-rules">
@@ -4101,10 +4810,7 @@ function renderRouteTab() {
            <span class="text-xs dim">Alle anzeigen →</span>
          </div>
          <div class="badge-row mt-1">
-           ${activeFifo.map((item) => {
-             const def = getFifoRule(item.ruleId);
-             return def ? `<span class="badge badge-gold">📜 ${escapeHtml(def.title)}</span>` : "";
-           }).join("")}
+           ${activeFifo.map((item) => `<span class="badge badge-gold">📜 ${escapeHtml(getFifoRuleDisplayTitle(item))}</span>`).join("")}
          </div>
        </div>`
     : "";
@@ -4116,157 +4822,160 @@ function renderRouteTab() {
        </div>`
     : "";
 
-  // Loch-Karten mit 5-Schritte-Flow
-  const holeCards = holes.map((h) => {
-    const isExpanded = h.id === state.expandedHoleId;
-    const myScore = h.scores?.[pid];
-    const myScoreItem = myScoreBreakdown.holeItems.find((item) => item.holeId === h.id);
-    const isCheckedIn = Boolean(h.checkIns?.[pid]);
-    const checkedIds = Object.keys(h.checkIns || {}).filter((id) => state.room.players?.[id] && !state.room.players[id].removed);
-    const lockedCount = activePlayers.filter((p) => h.scores?.[p.id]?.locked).length;
-    const maxSips = calcMaxCountedSips(h.par, h.deckel);
-    const preload = getHolePreload(me);
-    const hasPin = Number.isFinite(h.lat) && Number.isFinite(h.lng);
-
-    const draft = getDraftSips(h.id, pid);
-    const displaySips = draft !== null ? draft : (myScore?.locked ? myScore.actualSips : 0);
-    const hasGegenwind = Boolean((me?.activeThisHole?.curses || []).includes("gegenwind"));
-    const previewScore = displaySips > 0
-      ? calcHoleDrinkScore({ actualSips: displaySips, preloadApplied: preload, par: h.par, deckel: h.deckel, drinkCategory: h.drinkCategory, hasGegenwind })
-      : null;
-
-    const avatarsHtml = checkedIds.length
-      ? `<div class="avatar-row">${checkedIds
-          .map((id) => {
-            const name = state.room.players[id]?.name || "?";
-            return `<span class="avatar-chip"><span class="avatar-dot">${escapeHtml(getInitials(name))}</span>${escapeHtml(name)}</span>`;
-          })
-          .join("")}</div>`
-      : `<div class="text-xs dim">Noch niemand eingecheckt</div>`;
-
-    let actionArea = "";
-    if (isExpanded) {
-      const stepBar = renderStepBar({
-        checkedIn: isCheckedIn,
-        ruleDone: Boolean(h.ruleStepDone),
-        fifoEnabled: settings.fifoMaxRules > 0,
-        cardsEnabled: settings.cardsEnabled,
-        locked: Boolean(myScore?.locked),
-        evaluated: Boolean(h.evaluated)
-      });
-
-      const ruleStepBox = settings.fifoMaxRules > 0 && !h.evaluated && !h.ruleStepDone
-        ? `<div class="card" style="padding:10px 12px;background:rgba(212,175,55,0.06);border-color:var(--border-gold);">
-             <div class="row-between">
-               <div>
-                 <div class="text-xs text-gold" style="font-weight:700;">Schritt 2: Zusatzregel (FIFO)</div>
-                 <div class="text-xs muted">${canPickRule ? "Loch-Boss / Host darf jetzt eine Regel ziehen." : "Wartet auf Loch-Boss oder Host."}</div>
-               </div>
-             </div>
-             ${canPickRule ? `
-               <div class="row-wrap mt-2">
-                 <button type="button" class="btn btn-gold btn-sm flex-1" data-action="draw-fifo-rule" data-hole-id="${escapeHtml(String(h.id))}">🎲 Regel ziehen</button>
-                 <button type="button" class="btn btn-secondary btn-sm" data-action="skip-fifo-step" data-hole-id="${escapeHtml(String(h.id))}">Überspringen</button>
-               </div>` : ""}
-           </div>`
-        : "";
-
-      const preloadWarn = !myScore?.locked && preload > 0
-        ? `<div class="pin-hint-bar" style="background:var(--danger-soft);border-color:rgba(224,90,90,0.45);color:#f7a4a4;">
-             <span>⛳ Vorbelastung an diesem Loch aktiv: <strong>+${escapeHtml(String(preload))}</strong> (wird automatisch addiert)</span>
-           </div>`
-        : "";
-
-      if (myScore?.locked) {
-        const displayedScore = myScoreItem?.points ?? myScore.effectiveScore;
-        const displayedPreload = myScoreItem?.preloadApplied ?? myScore.preloadApplied;
-        const resLabel = myScore.skipped
-          ? "Skip / Aufgegeben"
-          : myScore.kulanzSkip
-            ? "Kulanz-Skip"
-            : myScore.fullSpill
-              ? "Volles Glas verschüttet"
-              : myScore.deliberateSpill
-                ? "Absichtlich umgeworfen"
-                : `${myScore.actualSips} Schluck${myScore.actualSips === 1 ? "" : "e"}`;
-        actionArea = `
-          ${stepBar}
-          <div class="kpi-box" style="border-color:rgba(52,168,116,0.4);">
-            <div class="text-xs text-good" style="font-weight:700;">EINGETRAGEN &amp; GESPERRT ${myScore.crown ? "· 👑 LOCH-KRONE" : ""}</div>
-            <div class="kpi-value mt-1">${escapeHtml(formatScore(displayedScore))}</div>
-            <div class="kpi-label">${escapeHtml(resLabel)}${displayedPreload ? ` (inkl. +${escapeHtml(String(displayedPreload))} Handicap)` : ""}</div>
-          </div>
-          ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${escapeHtml(String(h.id))}" data-player-id="${escapeHtml(String(pid))}">Admin: Score korrigieren</button>` : ""}
-        `;
-      } else {
-        actionArea = `
-          ${stepBar}
-          ${preloadWarn}
-          <button type="button" class="btn ${isCheckedIn ? "btn-secondary" : "btn-primary"} btn-block" data-action="check-in" data-hole-id="${escapeHtml(String(h.id))}">
-            ${isCheckedIn ? "✓ Eingecheckt" : "Hier einchecken"}
-          </button>
-          ${ruleStepBox}
-          <div class="stepper">
-            <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${escapeHtml(String(h.id))}" data-delta="-1" ${displaySips <= 0 ? "disabled" : ""} aria-label="Minus">−</button>
-            <div class="stepper-display">
-              <div class="stepper-sips">${escapeHtml(String(displaySips))}</div>
-              <div class="stepper-score">
-                ${previewScore !== null
-                  ? `Score: <strong>${escapeHtml(formatScore(previewScore))}</strong>${displaySips >= maxSips ? " (Deckel)" : ""}`
-                  : `Schlücke wählen (Par ${escapeHtml(String(h.par))})`}
-              </div>
-            </div>
-            <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${escapeHtml(String(h.id))}" data-delta="1" ${displaySips >= maxSips + 2 ? "disabled" : ""} aria-label="Plus">+</button>
-          </div>
-          <div class="grid-2">
-            <button type="button" class="btn btn-danger" data-action="open-confirm-lock" data-hole-id="${escapeHtml(String(h.id))}" data-skipped="1">Skip (+${escapeHtml(String(calcSkipScore(h.deckel)))})</button>
-            <button type="button" class="btn btn-gold" data-action="open-confirm-lock" data-hole-id="${escapeHtml(String(h.id))}" data-skipped="0" ${displaySips < 1 ? "disabled" : ""}>Eintragen</button>
-          </div>
-          ${settings.cardsEnabled ? `<div class="text-xs dim">* Karten-Phase wird in Etappe 3 ergänzt.</div>` : ""}
-        `;
-      }
-
-      const hostControls = state.isHost
-        ? `<div class="row-wrap mt-1" style="border-top:1px solid var(--border);padding-top:10px;">
-             <div class="text-xs dim" style="width:100%;">Admin: Scores setzen / korrigieren</div>
-             ${Object.entries(state.room?.players || {}).filter(([, player]) => player && !player.removed).map(([playerId, player]) => {
-               if (playerId === pid) return "";
-               const score = h.scores?.[playerId];
-               return `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${escapeHtml(String(h.id))}" data-player-id="${escapeHtml(String(playerId))}">${escapeHtml(player.name || "Spieler")}: ${score?.locked ? "Score ändern" : "Score setzen"}</button>`;
-             }).join("")}
-             <button type="button" class="btn btn-secondary btn-sm" data-action="open-hole-editor" data-hole-id="${escapeHtml(h.id)}">Loch bearbeiten</button>
-             ${!routeLocked ? `             <button type="button" class="btn btn-secondary btn-sm" data-action="start-pin-move" data-hole-id="${escapeHtml(String(h.id))}">📍 Pin ${hasPin ? "verschieben" : "setzen"}</button>` : ""}
-             ${!h.evaluated && lockedCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="force-eval-hole" data-hole-id="${escapeHtml(String(h.id))}">Manuell auswerten (${lockedCount}/${activePlayers.length})</button>` : ""}
-             ${!h.evaluated && !routeLocked ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-hole" data-hole-id="${escapeHtml(String(h.id))}">Löschen</button>` : ""}
-           </div>`
-        : "";
-
-      actionArea += hostControls;
-    }
-
-    return `
-      <div class="hole-card ${isExpanded ? "is-current is-active" : ""} ${myScore?.locked ? "is-done" : ""}" id="hole-card-${escapeHtml(String(h.id))}">
-        <div class="hole-top" data-action="toggle-hole" data-hole-id="${escapeHtml(String(h.id))}" style="cursor:pointer;">
-          <div>
-            <div class="hole-num">Loch ${escapeHtml(String(h.order))}${h.isExtra ? " · Extra" : ""}${h.evaluated ? " · Abgeschlossen" : ""}${hasPin ? " · 📍" : ""}</div>
-            <div class="hole-name">${escapeHtml(h.name)}</div>
-            <div class="hole-meta">${escapeHtml(h.category || getDrinkMeta(h.drinkCategory).label)} · Par ${escapeHtml(String(h.par))} · Deckel +${escapeHtml(String(h.deckel))} · ${lockedCount}/${activePlayers.length} fertig${h.drink ? ` · ${escapeHtml(h.drink)}` : ""}${h.drinkAlt ? ` · Alkoholfrei: ${escapeHtml(h.drinkAlt)}` : ""}</div>
-          </div>
-          <div class="row">
-            <button type="button" class="icon-btn hole-drink-info" data-action="drink-info" data-cat="${escapeHtml(h.drinkCategory)}" title="Punktetabelle" aria-label="Punktetabelle">ⓘ</button>
-            ${myScore?.locked ? `<span class="badge badge-green tabular">${escapeHtml(formatScore(myScoreItem?.points ?? myScore.effectiveScore))}</span>` : ""}
-            <span class="dim text-sm">${isExpanded ? "▲" : "▼"}</span>
-          </div>
-        </div>
-        ${isExpanded ? `<div class="stack mt-1">${avatarsHtml}${actionArea}</div>` : ""}
-      </div>
-    `;
-  }).join("");
-
   const relevantFeed = getSortedFeedEntries("game");
   const latestThree = relevantFeed.slice(-3);
+
+  const currentHole = holes.find((h) => !h.evaluated) || null;
+  const visibleHoles = state.isHost ? holes : (currentHole ? [currentHole] : []);
+  const topLeader = computeStandings(state.room)[0] || null;
+  const allDoneCard = !state.isHost && holes.length > 0 && !currentHole
+    ? `<div class="card card-gold empty-state">
+         <strong>Alle Löcher abgeschlossen!</strong>
+         ${topLeader ? `<p class="text-sm muted mt-1">Aktueller Platz 1: <strong class="text-gold">${escapeHtml(topLeader.name)}</strong> (${escapeHtml(formatScore(topLeader.totalScore))})</p>` : ""}
+         <button type="button" class="btn btn-gold btn-sm mt-2" data-action="goto-scorecard">Zur Scorecard</button>
+       </div>`
+    : "";
+
+function renderHoleCard(h, pid, activePlayers, settings, me, myScoreBreakdown, routeLocked) {
+  const isExpanded = state.isHost ? h.id === state.expandedHoleId : true;
+  const myScore = h.scores?.[pid];
+  const myScoreItem = myScoreBreakdown.holeItems.find((item) => item.holeId === h.id);
+  const isCheckedIn = Boolean(h.checkIns?.[pid]);
+  const checkedIds = Object.keys(h.checkIns || {}).filter((id) => state.room.players?.[id] && !state.room.players[id].removed);
+  const lockedCount = activePlayers.filter((p) => h.scores?.[p.id]?.locked).length;
+  const maxSips = calcMaxCountedSips(h.par, h.deckel);
+  const preload = getHolePreload(me);
+  const hasPin = Number.isFinite(h.lat) && Number.isFinite(h.lng);
+  const canPickRule = state.isHost || pid === getLatestRuleChooserId();
+
+  const draft = getDraftSips(h.id, pid);
+  const displaySips = draft !== null ? draft : (myScore?.locked ? myScore.actualSips : 0);
+  const hasGegenwind = Boolean((me?.activeThisHole?.curses || []).includes("gegenwind"));
+  const previewScore = displaySips > 0
+    ? calcHoleDrinkScore({ actualSips: displaySips, preloadApplied: preload, par: h.par, deckel: h.deckel, drinkCategory: h.drinkCategory, hasGegenwind })
+    : null;
+
+  const avatarsHtml = checkedIds.length
+    ? `<div class="avatar-row">${checkedIds
+        .map((id) => {
+          const name = state.room.players[id]?.name || "?";
+          return `<span class="avatar-chip"><span class="avatar-dot">${escapeHtml(getInitials(name))}</span>${escapeHtml(name)}</span>`;
+        })
+        .join("")}</div>`
+    : `<div class="text-xs dim">Noch niemand eingecheckt</div>`;
+
+  let actionArea = "";
+  if (isExpanded) {
+    const stepBar = renderStepBar({
+      checkedIn: isCheckedIn,
+      ruleDone: Boolean(h.ruleStepDone),
+      fifoEnabled: settings.fifoMaxRules > 0,
+      cardsEnabled: settings.cardsEnabled,
+      locked: Boolean(myScore?.locked),
+      evaluated: Boolean(h.evaluated)
+    });
+    // ... logic for actionArea
+    const holeOneRuleHint = Number(h.order ?? h.number) === 1 && settings.fifoMaxRules > 0 && activeFifo.length === 0 && !state.room?.queuedRule
+      ? `<div class="text-xs muted" style="padding:7px 10px;border-radius:var(--radius-sm);background:var(--bg-soft);border:1px solid var(--border);">Auf Loch 1 ist standardmäßig noch keine Zusatzregel aktiv.</div>`
+      : "";
+
+    const preloadWarn = !myScore?.locked && preload > 0
+      ? `<div class="pin-hint-bar" style="background:var(--danger-soft);border-color:rgba(224,90,90,0.45);color:#f7a4a4;">
+           <span>⛳ Vorbelastung an diesem Loch aktiv: <strong>+${escapeHtml(String(preload))}</strong> (wird automatisch addiert)</span>
+         </div>`
+      : "";
+
+    if (myScore?.locked) {
+      const displayedScore = myScoreItem?.points ?? myScore.effectiveScore;
+      const displayedPreload = myScoreItem?.preloadApplied ?? myScore.preloadApplied;
+      const resLabel = myScore.skipped
+        ? "Skip / Aufgegeben"
+        : myScore.kulanzSkip
+          ? "Kulanz-Skip"
+          : myScore.fullSpill
+            ? "Volles Glas verschüttet"
+            : myScore.deliberateSpill
+              ? "Absichtlich umgeworfen"
+              : `${myScore.actualSips} Schluck${myScore.actualSips === 1 ? "" : "e"}`;
+      actionArea = `
+        ${stepBar}
+        <div class="kpi-box" style="border-color:rgba(52,168,116,0.4);">
+          <div class="text-xs text-good" style="font-weight:700;">EINGETRAGEN &amp; GESPERRT ${myScore.crown ? "· 👑 LOCH-KRONE" : ""}</div>
+          <div class="kpi-value mt-1">${escapeHtml(formatScore(displayedScore))}</div>
+          <div class="kpi-label">${escapeHtml(resLabel)}${displayedPreload ? ` (inkl. +${escapeHtml(String(displayedPreload))} Handicap)` : ""}</div>
+        </div>
+        ${state.isHost ? `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${escapeHtml(String(h.id))}" data-player-id="${escapeHtml(String(pid))}">Admin: Score korrigieren</button>` : ""}
+      `;
+    } else {
+      actionArea = `
+        ${stepBar}
+        ${preloadWarn}
+        <button type="button" class="btn ${isCheckedIn ? "btn-secondary" : "btn-primary"} btn-block" data-action="check-in" data-hole-id="${escapeHtml(String(h.id))}">
+          ${isCheckedIn ? "✓ Eingecheckt" : "Hier einchecken"}
+        </button>
+        ${holeOneRuleHint}
+        <div class="stepper">
+          <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${escapeHtml(String(h.id))}" data-delta="-1" ${displaySips <= 0 ? "disabled" : ""} aria-label="Minus">−</button>
+          <div class="stepper-display">
+            <div class="stepper-sips">${escapeHtml(String(displaySips))}</div>
+            <div class="stepper-score">
+              ${previewScore !== null
+                ? `Score: <strong>${escapeHtml(formatScore(previewScore))}</strong>${displaySips >= maxSips ? " (Deckel)" : ""}`
+                : `Schlücke wählen (Par ${escapeHtml(String(h.par))})`}
+            </div>
+          </div>
+          <button type="button" class="stepper-btn" data-action="sip-step" data-hole-id="${escapeHtml(String(h.id))}" data-delta="1" ${displaySips >= maxSips + 2 ? "disabled" : ""} aria-label="Plus">+</button>
+        </div>
+        <div class="grid-2">
+          <button type="button" class="btn btn-danger" data-action="open-confirm-lock" data-hole-id="${escapeHtml(String(h.id))}" data-skipped="1">Skip (+${escapeHtml(String(calcSkipScore(h.deckel)))})</button>
+          <button type="button" class="btn btn-gold" data-action="open-confirm-lock" data-hole-id="${escapeHtml(String(h.id))}" data-skipped="0" ${displaySips < 1 ? "disabled" : ""}>Eintragen</button>
+        </div>
+        ${settings.cardsEnabled ? `<div class="text-xs dim">* Karten-Phase wird in Etappe 3 ergänzt.</div>` : ""}
+      `;
+    }
+
+    const hostControls = state.isHost
+      ? `<div class="row-wrap mt-1" style="border-top:1px solid var(--border);padding-top:10px;">
+           <div class="text-xs dim" style="width:100%;">Admin: Scores setzen / korrigieren</div>
+           ${Object.entries(state.room?.players || {}).filter(([, player]) => player && !player.removed).map(([playerId, player]) => {
+             if (playerId === pid) return "";
+             const score = h.scores?.[playerId];
+             return `<button type="button" class="btn btn-secondary btn-sm" data-action="admin-edit-score" data-hole-id="${escapeHtml(String(h.id))}" data-player-id="${escapeHtml(String(playerId))}">${escapeHtml(player.name || "Spieler")}: ${score?.locked ? "Score ändern" : "Score setzen"}</button>`;
+           }).join("")}
+           <button type="button" class="btn btn-secondary btn-sm" data-action="open-hole-editor" data-hole-id="${escapeHtml(h.id)}">Loch bearbeiten</button>
+           ${!routeLocked ? `             <button type="button" class="btn btn-secondary btn-sm" data-action="start-pin-move" data-hole-id="${escapeHtml(String(h.id))}">📍 Pin ${hasPin ? "verschieben" : "setzen"}</button>` : ""}
+           ${!h.evaluated && lockedCount > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="force-eval-hole" data-hole-id="${escapeHtml(String(h.id))}">Manuell auswerten (${lockedCount}/${activePlayers.length})</button>` : ""}
+           ${!h.evaluated && !routeLocked ? `<button type="button" class="btn btn-danger btn-sm" data-action="delete-hole" data-hole-id="${escapeHtml(String(h.id))}">Löschen</button>` : ""}
+         </div>`
+      : "";
+
+    actionArea += hostControls;
+  }
+
+  return `
+    <div class="hole-card ${isExpanded ? "is-current is-active" : ""} ${myScore?.locked ? "is-done" : ""}" id="hole-card-${escapeHtml(String(h.id))}">
+      <div class="hole-top" data-action="toggle-hole" data-hole-id="${escapeHtml(String(h.id))}" style="cursor:pointer;">
+        <div>
+          <div class="hole-num">Loch ${escapeHtml(String(h.order))}${h.isExtra ? " · Extra" : ""}${h.evaluated ? " · Abgeschlossen" : ""}${hasPin ? " · 📍" : ""}</div>
+          <div class="hole-name">${escapeHtml(h.name)}</div>
+          <div class="hole-meta">${escapeHtml(h.category || getDrinkMeta(h.drinkCategory).label)} · Par ${escapeHtml(String(h.par))} · Deckel +${escapeHtml(String(h.deckel))} · ${lockedCount}/${activePlayers.length} fertig${h.drink ? ` · ${escapeHtml(h.drink)}` : ""}${h.drinkAlt ? ` · Alkoholfrei: ${escapeHtml(h.drinkAlt)}` : ""}</div>
+        </div>
+        <div class="row">
+          <button type="button" class="icon-btn hole-drink-info" data-action="drink-info" data-cat="${escapeHtml(h.drinkCategory)}" title="Punktetabelle" aria-label="Punktetabelle">ⓘ</button>
+          ${myScore?.locked ? `<span class="badge badge-green tabular">${escapeHtml(formatScore(myScoreItem?.points ?? myScore.effectiveScore))}</span>` : ""}
+          <span class="dim text-sm">${isExpanded ? "▲" : "▼"}</span>
+        </div>
+      </div>
+      ${isExpanded ? `<div class="stack mt-1">${avatarsHtml}${actionArea}</div>` : ""}
+    </div>
+  `;
+}
+
+
+  const holeCards = visibleHoles.map((h) => renderHoleCard(h, pid, activePlayers, settings, me, myScoreBreakdown, routeLocked)).join("");
+
   const miniFeedCard = `
-    <button type="button" class="card mini-feed-card" data-action="open-live-feed" aria-label="Vollständigen Live-Feed öffnen">
+    <button type="button" class="card mini-feed-card" id="mini-feed-card" data-action="open-live-feed" aria-label="Vollständigen Live-Feed öffnen">
       <div class="row-between">
         <span class="section-label" style="padding:0;">Live-Feed (${relevantFeed.length})</span>
         <span class="text-xs dim">Verlauf öffnen →</span>
@@ -4287,9 +4996,13 @@ function renderRouteTab() {
   root.innerHTML = `
     ${miniFeedCard}
     ${(holes.length > 0 || state.isHost) ? hybridMapCard : ""}
-    ${holeEmpty}
+    ${buildMiniRankingCard()}
     ${adminBar}
+    ${ruleDraftBanner}
+    ${queuedRuleBanner}
     ${miniRulesBar}
+    ${holeEmpty}
+    ${allDoneCard}
     <div class="stack">${holeCards}</div>
   `;
   updateMiniFeedStickyOffset();
@@ -4368,9 +5081,7 @@ function fmtSigned(value) {
 
 function renderScorecardBreakdownTable() {
   const holes = getSortedHoles(state.room);
-  const rows = getRoomPlayersArray()
-    .map((player) => computePlayerScoreBreakdown(state.room, player.id))
-    .sort((a, b) => a.total - b.total);
+  const rows = computeStandings(state.room);
 
   if (!rows.length) return `<div class="empty-state">Noch keine Spieler im Raum.</div>`;
 
@@ -4528,7 +5239,9 @@ function renderScorecardTab() {
       tag = `<span class="text-xs dim">(du)</span>`;
     }
     return `
-      <div class="lb-row ${row.id === pid ? "is-me" : ""} ${row.rank === 1 ? "rank-1" : ""} ${row.paused ? "is-paused" : ""}">
+      <div class="lb-row ${row.id === pid ? "is-me" : ""} ${row.rank === 1 ? "rank-1" : ""} ${row.paused ? "is-paused" : ""}"
+           data-action="open-score-breakdown" data-player-id="${escapeHtml(String(row.id))}"
+           role="button" tabindex="0" aria-label="Einzelrechnung von ${escapeHtml(row.name)} öffnen">
         <div class="lb-rank">${row.rank ?? "–"}</div>
         <div>
           <div class="lb-name">${escapeHtml(row.name)} ${tag}</div>
@@ -4592,15 +5305,22 @@ function renderRulesTab() {
   const activeCardsHtml = activeFifo.length > 0
     ? activeFifo.map((entry, idx) => {
         const def = getFifoRule(entry.ruleId);
-        if (!def) return "";
+          const displayDef = def || {
+            title: `Frühere Regel (${String(entry.ruleId || "unbekannt")})`,
+            category: "behavior",
+            isLanguage: false,
+            short: "Diese Zusatzregel stammt aus einer älteren Pool-Version.",
+            detail: "Sie bleibt in diesem Raum sichtbar, ist aber nicht mehr im aktuellen Regelpool."
+          };
+          const ruleDef = displayDef;
         let extra = "";
-        if (def.special === "tabu") {
+          if (ruleDef.special === "tabu") {
           const words = entry.tabuWords || [];
           extra = `
             <div class="tabu-chip-row">${words.map((w) => `<span class="tabu-chip">🚫 ${escapeHtml(w)}</span>`).join("")}</div>
             ${canEditTabu ? `<div class="row-wrap"><button type="button" class="btn btn-secondary btn-sm" data-action="tabu-reroll" data-uid="${escapeHtml(String(entry.uid))}">Neu würfeln</button><button type="button" class="btn btn-secondary btn-sm" data-action="tabu-edit" data-uid="${escapeHtml(String(entry.uid))}">Anpassen</button></div>` : ""}
           `;
-        } else if (def.special === "thumb") {
+        } else if (ruleDef.special === "thumb") {
           const masterName = state.room.players?.[entry.thumbMasterId]?.name || "?";
           const master = state.room.players?.[entry.thumbMasterId];
           const masterWarn = !master || master.removed || master.paused ? " (inaktiv — bitte weitergeben)" : "";
@@ -4613,7 +5333,7 @@ function renderRulesTab() {
               </div>
             </div>
           `;
-        } else if (def.special === "buddies") {
+        } else if (ruleDef.special === "buddies") {
           const groups = Array.isArray(entry.buddyGroups) ? entry.buddyGroups : [];
           extra = `
             <div class="buddy-grid">
@@ -4631,25 +5351,32 @@ function renderRulesTab() {
             <div class="row-between">
               <div class="row" style="flex-wrap:wrap;">
                 <span class="badge badge-gold">Slot ${idx + 1}/${maxSlots}</span>
-                <span class="rule-cat-pill ${def.isLanguage ? "is-lang" : ""}">${escapeHtml(getFifoCategoryLabel(def.category))}</span>
+                <span class="rule-cat-pill ${ruleDef.isLanguage ? "is-lang" : ""}">${escapeHtml(getFifoCategoryLabel(ruleDef.category))}</span>
               </div>
               ${state.isHost ? `<button type="button" class="btn btn-ghost btn-sm text-bad fifo-remove" data-action="fifo-remove" data-uid="${escapeHtml(String(entry.uid))}">Entfernen</button>` : ""}
             </div>
-            <div class="card-title">${escapeHtml(def.title)}</div>
-            <div class="text-xs muted">${escapeHtml(def.short)} ${escapeHtml(def.detail)}</div>
+            <div class="card-title">${escapeHtml(getFifoRuleDisplayTitle(entry))}</div>
+            <div class="text-xs muted">${escapeHtml(ruleDef.short)} ${escapeHtml(ruleDef.detail)}</div>
             ${extra}
           </div>
         `;
       }).join("")
     : `<div class="empty-state" style="padding:14px;">Aktuell keine FIFO-Zusatzregel aktiv.${maxSlots > 0 ? " Zieh oben eine Regel für eure Runde!" : ""}</div>`;
 
-  // 22er-Pool Liste (aufklappbar)
+  const enabledRulesCount = FIFO_RULES.filter((r) => isRuleEnabled(settings, r.id)).length;
+
+  // Regelpool-Liste (aufklappbar)
   const poolHtml = state.showAllFifoPool
     ? `<div class="stack-sm mt-2">
          ${FIFO_RULES.map((r) => {
            const isAct = activeFifo.some((x) => x.ruleId === r.id);
+           const enabled = isRuleEnabled(settings, r.id);
+           const toggleHtml = state.isHost
+             ? `<button type="button" class="rule-toggle-btn ${enabled ? "" : "is-off"}" data-action="toggle-rule-enabled" data-rule-id="${escapeHtml(r.id)}">${enabled ? "Aktiv" : "Aus"}</button>`
+             : (!enabled ? `<span class="badge">Aus</span>` : "");
+             
            return `
-             <div class="rule-pool-item ${isAct ? "is-active" : ""}">
+             <div class="rule-pool-item ${isAct ? "is-active" : ""} ${!enabled ? "is-disabled" : ""}">
                <div>
                  <div class="row" style="flex-wrap:wrap;gap:5px;">
                    <strong class="text-sm">${escapeHtml(r.title)}</strong>
@@ -4658,7 +5385,10 @@ function renderRulesTab() {
                  </div>
                  <div class="text-xs dim mt-1">${escapeHtml(r.short)}</div>
                </div>
-               ${state.isHost && !isAct && maxSlots > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-action="fifo-activate-manual" data-rule-id="${escapeHtml(String(r.id))}">Aktiv</button>` : ""}
+               <div class="row" style="gap:5px;align-items:center;">
+                 ${toggleHtml}
+                 ${state.isHost && !isAct && maxSlots > 0 && enabled ? `<button type="button" class="btn btn-secondary btn-sm" data-action="fifo-activate-manual" data-rule-id="${escapeHtml(String(r.id))}">Aktiv</button>` : ""}
+               </div>
              </div>
            `;
          }).join("")}
@@ -4670,13 +5400,14 @@ function renderRulesTab() {
       <div class="card-header">
         <div>
           <h2 class="card-title">FIFO-Regelboard (${activeFifo.length}/${maxSlots})</h2>
-          <p class="card-subtitle">Älteste Regel rutscht raus · max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× strafbar/Spieler/Loch</p>
+          <p class="card-subtitle">Regel-Pool (${enabledRulesCount}/${FIFO_RULES.length} aktiv)</p>
         </div>
         ${state.isHost && maxSlots > 0 ? `<button type="button" class="btn btn-gold btn-sm" data-action="draw-fifo-rule">🎲 Ziehen</button>` : ""}
+        ${state.isHost && state.room?.queuedRule ? `<button type="button" class="btn btn-secondary btn-sm" data-action="activate-queued-now">Jetzt aktivieren</button>` : ""}
       </div>
       <div class="stack-sm">${activeCardsHtml}</div>
       <button type="button" class="btn btn-secondary btn-sm btn-block mt-2" data-action="toggle-fifo-pool">
-        ${state.showAllFifoPool ? "22er-Regelpool ausblenden ▲" : "Alle 22 Regeln anzeigen ▼"}
+        ${state.showAllFifoPool ? `${FIFO_RULES.length} Regeln ausblenden ▲` : `Alle ${FIFO_RULES.length} Regeln anzeigen ▼`}
       </button>
       ${poolHtml}
     </div>
@@ -4974,6 +5705,16 @@ function bindEvents() {
     });
   });
 
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const actionable = target.closest('[role="button"][data-action="open-score-breakdown"], [role="button"][data-action="toggle-route-ranking"]');
+    if (!actionable || target.matches("input, textarea, select, button")) return;
+    event.preventDefault();
+    actionable.click();
+  });
+
   document.addEventListener("click", async (e) => {
     if (!(e.target instanceof Element)) return;
     const el = e.target.closest("[data-action]");
@@ -5096,7 +5837,8 @@ function bindEvents() {
             let latestHolderId = holderId;
             if (roleUid) {
               const roleSnap = await fb.get(roomRef("fifo/active"));
-              const currentRule = (Array.isArray(roleSnap.val()) ? roleSnap.val() : [])
+              const rawRules = roleSnap.val();
+              const currentRule = (Array.isArray(rawRules) ? rawRules : Object.values(rawRules || {})).filter(Boolean)
                 .find((item) => item.uid === roleUid);
               if (!currentRule) throw new Error("Die aktive Regel für die Rollenübergabe wurde nicht gefunden.");
               latestHolderId = currentRule.thumbMasterId || "";
@@ -5109,7 +5851,7 @@ function bindEvents() {
             if (roleUid) {
               let found = false;
               const tx = await fb.runTransaction(roomRef("fifo/active"), (current) => {
-                const list = Array.isArray(current) ? current.map((item) => ({ ...item })) : [];
+                const list = (Array.isArray(current) ? current : Object.values(current || {})).filter(Boolean).map((item) => ({ ...item }));
                 const rule = list.find((item) => item.uid === roleUid);
                 if (!rule) return;
                 const holder = state.room?.players?.[rule.thumbMasterId];
@@ -5351,9 +6093,54 @@ function bindEvents() {
     }
     if (action === "goto-rules") {
       state.tab = "rules";
+      try { localStorage.setItem(LS_TAB, state.tab); } catch {}
       renderAll();
       window.scrollTo({ top: 0, behavior: "instant" });
       return;
+    }
+    if (action === "goto-scorecard") {
+      state.tab = "scorecard";
+      try { localStorage.setItem(LS_TAB, state.tab); } catch {}
+      renderAll();
+      window.scrollTo({ top: 0, behavior: "instant" });
+      return;
+    }
+    if (action === "toggle-route-ranking") {
+      state.routeRankingExpanded = !state.routeRankingExpanded;
+      renderRouteTab();
+      return;
+    }
+    if (action === "open-rule-draft") {
+      state.dismissedRuleDraftId = null;
+      state.ruleDraftOpenManual = true;
+      syncRuleDraftOverlay();
+      return;
+    }
+    if (action === "dismiss-rule-draft") {
+      state.dismissedRuleDraftId = state.room?.ruleDraft?.draftId || null;
+      state.ruleDraftOpenManual = false;
+      hideRuleDraftOverlay();
+      return;
+    }
+    if (action === "select-rule-draft-option") {
+      const optId = el.dataset.optionId;
+      const draft = state.room?.ruleDraft;
+      const opt = (draft?.options || []).find((o) => o.id === optId);
+      if (!draft || !opt) return;
+      if (opt.needsInput || opt.isCustom || opt.special === "tabu") {
+        state.selectedRuleDraftOptionId = opt.id;
+        state.ruleDraftInput = opt.special === "tabu" ? pickRandomTabuWords().join(", ") : "";
+        syncRuleDraftOverlay();
+        return;
+      }
+      return runSafeAction(el, () => pickRuleDraft(draft.draftId, opt.id), "Regelwahl fehlgeschlagen.");
+    }
+    if (action === "confirm-rule-draft") {
+      const inputVal = $("#rule-draft-input")?.value ?? state.ruleDraftInput;
+      return runSafeAction(el, () => pickRuleDraft(el.dataset.draftId, el.dataset.optionId, inputVal), "Regelwahl fehlgeschlagen.");
+    }
+    if (action === "blind-card-no-card") {
+      return runSafeAction(el, () => applyBlindCardFallbackPenalty(el.dataset.historyId, el.dataset.playerId, el.dataset.caseId), "Strafpunkt konnte nicht gebucht werden.");
     }
 
     if (action === "sip-step") {
@@ -5393,6 +6180,10 @@ function bindEvents() {
     }
 
     // FIFO-Regelboard
+    if (action === "activate-queued-now" && state.isHost) {
+      return runSafeAction(el, () => activateQueuedRuleIfDue(null, { forceNow: true }), "Konnte wartende Regel nicht aktivieren.");
+    }
+
     if (action === "draw-fifo-rule") {
       const chooser = getLatestRuleChooserId();
       if (el.dataset.holeId && !state.isHost && effectivePlayerId() !== chooser) {
@@ -5415,6 +6206,9 @@ function bindEvents() {
     }
     if (action === "fifo-activate-manual" && state.isHost) {
       return activateFifoRule({ manualRuleId: el.dataset.ruleId, holeId: null });
+    }
+    if (action === "toggle-rule-enabled" && state.isHost) {
+      return toggleRuleEnabled(el.dataset.ruleId, el);
     }
     if (action === "fifo-remove" && state.isHost) {
       return removeFifoRule(el.dataset.uid);
@@ -5581,7 +6375,47 @@ function bindEvents() {
         return;
       }
       const oldLimit = Number(latestRoom?.settings?.fifoMaxRules ?? DEFAULT_SETTINGS.fifoMaxRules);
-      const currentActive = Array.isArray(latestRoom?.fifo?.active) ? latestRoom.fifo.active.filter(Boolean) : [];
+      const rawCurrentActive = latestRoom?.fifo?.active;
+      const currentActive = Array.isArray(rawCurrentActive)
+        ? rawCurrentActive.filter(Boolean)
+        : Object.values(rawCurrentActive || {}).filter(Boolean);
+      if (newLimit === 0 && (latestRoom?.ruleDraft || latestRoom?.queuedRule || currentActive.length > 0)) {
+        const ok = await confirmAction({
+          title: "Zusatzregeln ausschalten?",
+          message: "Offene Regelwahl, wartende Regel und aktive FIFO-Regeln werden entfernt.",
+          confirmText: "Ausschalten",
+          cancelText: "Abbrechen",
+          danger: true
+        });
+        if (!ok) {
+          t.value = String(oldLimit);
+          return;
+        }
+        if (!state.isHost) {
+          t.value = String(oldLimit);
+          showToast("Admin-Rechte fehlen.", "error");
+          return;
+        }
+        const saved = await runSafeAction(t, async () => {
+          const tx = await fb.runTransaction(roomRef(), (curr) => {
+            if (!curr) return curr;
+            curr.settings = curr.settings || {};
+            curr.settings.fifoMaxRules = 0;
+            curr.ruleDraft = null;
+            curr.queuedRule = null;
+            curr.fifo = { ...(curr.fifo || {}), active: [] };
+            return curr;
+          });
+          if (!tx.committed) throw new Error("FIFO-Einstellung konnte nicht gespeichert werden.");
+        }, "FIFO-Einstellung konnte nicht gespeichert werden.");
+        if (!saved) {
+          t.value = String(oldLimit);
+        } else {
+          hideRuleDraftOverlay();
+          await addFeedAfterCommit("admin", "Zusatzregeln ausgeschaltet (offene Regelwahl, wartende und aktive Regeln entfernt).", true);
+        }
+        return;
+      }
       if (currentActive.length > newLimit) {
         const dropCount = currentActive.length - newLimit;
         const confirmed = await confirmAction({
@@ -5606,7 +6440,10 @@ function bindEvents() {
         const saved = await runSafeAction(t, async () => {
           const tx = await fb.runTransaction(roomRef(), (curr) => {
             if (!curr) return curr;
-            const activeRules = Array.isArray(curr.fifo?.active) ? curr.fifo.active.filter(Boolean) : [];
+            const rawActiveRules = curr.fifo?.active;
+            const activeRules = Array.isArray(rawActiveRules)
+              ? rawActiveRules.filter(Boolean)
+              : Object.values(rawActiveRules || {}).filter(Boolean);
             if (activeRules.map((rule) => rule.uid).join("|") !== confirmedRuleIds.join("|")) {
               rulesChanged = true;
               return;
@@ -5798,3 +6635,82 @@ async function boot() {
 }
 
 boot();
+
+function showRuleDisableChoiceModal(ruleTitle) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (choice) => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      resolve(choice);
+    };
+    openModal({
+      title: `„${ruleTitle}“ deaktivieren`,
+      bodyHtml: `<p class="text-sm muted">Diese Regel ist aktuell aktiv oder wartet auf Aktivierung. Wie möchtest du vorgehen?</p>`,
+      footerHtml: `
+        <button type="button" class="btn btn-secondary" id="rdc-cancel">Abbrechen</button>
+        <button type="button" class="btn btn-secondary" id="rdc-future">Nur künftig sperren</button>
+        <button type="button" class="btn btn-danger" id="rdc-remove">Sofort entfernen &amp; sperren</button>
+      `,
+      onMount: (root) => {
+        $("#rdc-cancel", root)?.addEventListener("click", () => finish("cancel"));
+        $("#rdc-future", root)?.addEventListener("click", () => finish("future_only"));
+        $("#rdc-remove", root)?.addEventListener("click", () => finish("remove_and_disable"));
+      }
+    });
+  });
+}
+
+async function toggleRuleEnabled(ruleId, triggerBtn = null) {
+  if (!state.isHost) {
+    showToast("Nur ein Admin darf Regeln schalten.", "error");
+    return false;
+  }
+  const def = getFifoRule(ruleId);
+  if (!def) return false;
+  const settings = getSettings();
+  const currentlyEnabled = isRuleEnabled(settings, ruleId);
+  const nextEnabled = !currentlyEnabled;
+
+  let removeActiveToo = false;
+  if (!nextEnabled) {
+    const activeList = getActiveFifoList();
+    const isActiveNow = activeList.some((r) => r.ruleId === ruleId);
+    const isQueuedNow = state.room?.queuedRule?.ruleId === ruleId;
+    if (isActiveNow || isQueuedNow) {
+      const choice = await showRuleDisableChoiceModal(def.title);
+      if (choice === "cancel") return false;
+      removeActiveToo = choice === "remove_and_disable";
+    }
+  }
+
+  const prevDisabledMap = { ...(state.room?.settings?.disabledRuleIds || {}) };
+  return runSafeAction(triggerBtn, async () => {
+    try {
+      const updates = {
+        [`settings/disabledRuleIds/${ruleId}`]: nextEnabled ? null : true
+      };
+      if (removeActiveToo) {
+        const remainingActive = getActiveFifoList().filter((r) => r.ruleId !== ruleId);
+        updates["fifo/active"] = remainingActive;
+        if (state.room?.queuedRule?.ruleId === ruleId) updates["queuedRule"] = null;
+      }
+      await fb.update(roomRef(), updates);
+      await addFeedAfterCommit(
+        "rule",
+        nextEnabled
+          ? `Regel im Pool wieder aktiviert: „${def.title}“.`
+          : `Regel im Pool deaktiviert: „${def.title}“${removeActiveToo ? " (sofort entfernt)" : ""}.`,
+        true
+      );
+      showToast(nextEnabled ? `Aktiv: ${def.title}` : `Aus: ${def.title}`, "success");
+      return true;
+    } catch (error) {
+      // Rollback des lokalen Zustands bei Fehler
+      if (state.room?.settings) state.room.settings.disabledRuleIds = prevDisabledMap;
+      renderAll();
+      throw error;
+    }
+  }, "Regel-Status konnte nicht gespeichert werden.");
+}

@@ -13,11 +13,14 @@ import {
   MAX_VIOLATIONS_PER_RULE_PER_HOLE,
   cryptoPick,
   cryptoRandInt,
+  cryptoChance,
   getDrinkMeta,
   getCurrentRuleHoleId,
   countPlayerRuleViolationsAtHole,
+  isRuleEnabled,
+  getFifoRuleDisplayTitle,
   escapeHtml
-} from "./data.js?v=20261222j";
+} from "./data.js?v=20261223d";
 
 let activeConfirmResolve = null;
 
@@ -181,15 +184,13 @@ function getWheelViolationOptions(state) {
     .filter(Boolean)
     .map((rule) => {
       const ruleId = rule.ruleId || rule.id;
-      const definition = FIFO_RULES.find((item) => item.id === ruleId) || rule;
-      if (!definition?.title) return null;
-      // fifo: and preset: are separate rule namespaces; only identical keys share the per-hole limit.
-      const key = `fifo:${definition.id || ruleId}`;
+      const definition = FIFO_RULES.find((item) => item.id === ruleId) || null;
+      const key = `fifo:${definition?.id || ruleId || "legacy"}`;
       if (seenKeys.has(key)) return null;
       seenKeys.add(key);
       return {
-        value: `active:${definition.id || ruleId}`,
-        label: definition.title,
+        value: `active:${definition?.id || ruleId || "legacy"}`,
+        label: getFifoRuleDisplayTitle(rule),
         ruleKey: key,
         kind: "wheel",
         requiresNote: false
@@ -282,7 +283,7 @@ export function openReportViolationModal({
 
       <div id="report-note-wrap" style="display:none;margin-top:10px;">
         <label class="field-label" for="report-note">Kurze Beschreibung (Pflichtfeld)</label>
-        <input id="report-note" type="text" class="input" maxlength="80" placeholder="z. B. Glas nicht abgestellt" />
+        <input id="report-note" type="text" class="input" maxlength="80" placeholder="z. B. Falsche Hand beim Trinken" />
       </div>
 
       <div id="report-limit-box" class="report-status-box mt-2"></div>
@@ -1298,29 +1299,33 @@ export async function searchMapPlaces(query) {
 /* =========================================================
    FIFO-REGEL-AUSWAHLLOGIK (OHNE SPRACHREGEL-LIMIT)
 ========================================================= */
-export function pickNextFifoRule(activeRules = [], maxSlots = 2) {
+export function pickNextFifoRule(activeRules = [], maxSlots = 2, settings = null, queuedRule = null) {
   if (maxSlots <= 0) return { error: "FIFO-Regeln sind im Setup auf 0 (Aus) gestellt." };
 
-  const current = Array.isArray(activeRules) ? activeRules : [];
-  const currentIds = new Set(current.map((r) => r.ruleId));
+  const current = Array.isArray(activeRules) ? activeRules : Object.values(activeRules || {});
+  const currentIds = new Set([
+    ...current.map((r) => r?.ruleId),
+    queuedRule?.ruleId
+  ].filter(Boolean));
 
-  const candidates = FIFO_RULES.filter((r) => !currentIds.has(r.id));
-
+  const candidates = FIFO_RULES.filter(
+    (r) => isRuleEnabled(settings, r.id) && !currentIds.has(r.id)
+  );
   const chosen = cryptoPick(candidates);
-  if (!chosen) return { error: "Keine freie Zusatzregel mehr verfügbar." };
+  if (!chosen) return { error: "Keine aktiven Zusatzregeln im Pool verfügbar." };
   return { rule: chosen };
 }
 
-export function canAddManualFifoRule(ruleId, activeRules = [], maxSlots = 2) {
+export function canAddManualFifoRule(ruleId, activeRules = [], maxSlots = 2, settings = null, queuedRule = null) {
   if (maxSlots <= 0) return { ok: false, reason: "FIFO-Regeln sind im Setup auf 0 (Aus) gestellt." };
   const def = FIFO_RULES.find((r) => r.id === ruleId);
   if (!def) return { ok: false, reason: "Regel nicht gefunden." };
+  if (!isRuleEnabled(settings, ruleId)) return { ok: false, reason: "Diese Regel ist aktuell im Pool deaktiviert." };
 
-  const current = Array.isArray(activeRules) ? activeRules : [];
-  if (current.some((r) => r.ruleId === ruleId)) {
-    return { ok: false, reason: "Diese Regel ist bereits aktiv." };
+  const current = Array.isArray(activeRules) ? activeRules : Object.values(activeRules || {});
+  if (current.some((r) => r?.ruleId === ruleId) || queuedRule?.ruleId === ruleId) {
+    return { ok: false, reason: "Diese Regel ist bereits aktiv oder wartet." };
   }
-
   return { ok: true, rule: def };
 }
 

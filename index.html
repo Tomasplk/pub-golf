@@ -11,7 +11,7 @@
   <title>Pub Golf Turnier</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="./style.css?v=20261222j" />
+  <link rel="stylesheet" href="./style.css?v=20261223d" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -246,9 +246,13 @@
   <!-- Eigenes Synchron-Overlay für 🚨 Petzen & Glücksrad (liegt über normalen Modals) -->
   <div id="court-modal-root" class="modal-root court-root hidden" aria-hidden="true"></div>
 
+
+  <!-- Eigenes Overlay für automatisches FIFO-Regelwahl-Popup (Batch B) -->
+  <div id="rule-draft-root" class="modal-root rule-draft-root hidden" aria-hidden="true"></div>
+
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="./config.js?v=20261222j"></script>
-  <script type="module" src="./app.js?v=20261222j"></script>
+  <script src="./config.js?v=20261223d"></script>
+  <script type="module" src="./app.js?v=20261223d"></script>
 </body>
 </html>
