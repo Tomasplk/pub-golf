@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 + Batch A/B/C (`?v=20261223e`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
+> Stand: Etappe 2 + Batch A/B/C (`?v=20261223f`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
 
 ## 1. Projektüberblick & Tech-Stack
 

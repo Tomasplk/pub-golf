@@ -20,7 +20,7 @@ import {
   isRuleEnabled,
   getFifoRuleDisplayTitle,
   escapeHtml
-} from "./data.js?v=20261223e";
+} from "./data.js?v=20261223f";
 
 let activeConfirmResolve = null;
 
