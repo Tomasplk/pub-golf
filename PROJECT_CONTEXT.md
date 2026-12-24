@@ -89,3 +89,21 @@
 - QR-Codes im Raum-Info-Modal nutzen extern `api.qrserver.com`.
 - Cache-Busting erfolgt manuell über `?v=...` in `index.html`, `app.js` und `features.js` (beim Ändern immer gemeinsam hochzählen).
 - Wird ein Handicap erst rückgängig gemacht, nachdem das betreffende Loch bereits ausgewertet wurde, rechnet die Scorecard/Breakdown sofort korrekt neu. Bei Admin-Scoreänderung oder -löschung werden Sieger, Loch-Boss und Kronen ausgewerteter Löcher gemeinsam neu abgeglichen.
+
+## 7. Code-Index (Stand `?v=20261223l`)
+
+- **Dateiumfang:** `index.html` (264 Z.), `style.css` (2909 Z.), `data.js` (1262 Z.), `features.js` (1514 Z.), `app.js` (7815 Z.)
+- **`state` in `app.js` (Z. 124–169):** `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `joinMode`, `rejoinCandidates`, `selectedRejoinPid`, `rejoinCodeChecked`, `backupLinkSession`, `room`, `tab`, `mapMode`, `pinMode`, `online`, `serverTimeOffset`, `expandedHoleId`, `viewedHoleId`, `unlockedPastHoleId`, `isLocatingMap`, `mapSearchQuery`, `mapSearchResults`, `lastEvaluatedSeen`, `initialSnapshotDone`, `courtOpenManual`, `dismissedCaseId`, `dismissedCourtKey`, `lastSeenCaseId`, `lastSeenSpinId`, `lastSeenRespinKey`, `renderedCourtKey`, `showAllFifoPool`, `adminPlayersExpanded`, `scorecardRankingExpanded`, `dismissedRuleDraftId`, `ruleDraftOpenManual`, `lastSeenRuleDraftId`, `selectedRuleDraftOptionId`, `ruleDraftInput`, `renderedRuleDraftKey`
+- **`data.js` (Kernfunktionen):**
+  - Konstanten & Regeln: `DEFAULT_SETTINGS` (Z. 6), `DRINK_CATEGORIES` (Z. 18), `BASIC_RULES` (Z. 93), `FIFO_RULES` (Z. 211), `WHEEL_SLICES` (Z. 419), `DIRECT_PENALTIES` (Z. 434)
+  - Scoring & Buckets: `calcHoleDrinkScore` (Z. 639), `computeShiftedBuckets` (Z. 743), `updateWheelHandicapBuckets` (Z. 795), `calcEffectiveScorePreload` (Z. 994), `computePlayerScoreBreakdown` (Z. 1003), `computeStandings` (Z. 1189)
+  - Kürzel & Filter: `buildPlayerShortCodes` (Z. 891), `getSortedHoles` (Z. 947), `countPlayerRuleViolationsAtHole` (Z. 966), `isCustomRuleTextActive` (Z. 480), `pickFifoOptions` (Z. 529)
+- **`features.js` (Kernfunktionen):**
+  - Modals & Stepbar: `confirmAction` (Z. 44), `openReportViolationModal` (Z. 207), `openFixedPenaltyModal` (Z. 399), `renderStepBar` (Z. 491)
+  - Golfplatz-SVG & Leaflet: `computePlayerMapPositions` (Z. 523), `buildPlayerMapStatusStrip` (Z. 609), `buildGolfFlagSvg` (Z. 662), `buildCourseSvg` (Z. 760), `ensureLeafletMap` (Z. 962), `locateUserOnMap` (Z. 1223), `searchMapPlaces` (Z. 1244)
+  - FIFO & Glücksrad: `pickNextFifoRule` (Z. 1384), `buildWheelSvg` (Z. 1434), `computeWheelSpinTarget` (Z. 1493)
+- **`app.js` (Kernfunktionen):**
+  - Session & Host-PIN: `saveSession` (Z. 192), `markRoomAsHost` (Z. 264), `isRoomHost` (Z. 270), `isLocalHostFor` (Z. 275), `syncHostStatus` (Z. 600), `subscribeRoom` (Z. 718), `handleCreateRoom` (Z. 1026), `handleJoinRoom` (Z. 1095), `handleInGameHostPinUnlock` (Z. 1158), `handleHostPinLogin` (Z. 1220), `completeRejoinSession` (Z. 1502)
+  - Löcher, Scores & Auswertung: `addHole` (Z. 1630), `deleteHole` (Z. 1742), `checkInHole` (Z. 1813), `lockScore` (Z. 1854), `evaluateHoleIfReady` (Z. 1941), `reconcileEvaluatedHole` (Z. 2104), `adminUpdatePlayerScore` (Z. 2190)
+  - Gericht & Undo/Redo: `createCourtCase` (Z. 2563), `respinResolvedCourtCase` (Z. 3005), `applyHistoryUndoState` (Z. 3115)
+  - Views & Events: `openRoomInfoModal` (Z. 4772), `openDresscodeChecklistModal` (Z. 5280), `resolveViewedHoleState` (Z. 5307), `renderRouteTab` (Z. 5423), `openScoreBreakdownModal` (Z. 5988), `renderScorecardTab` (Z. 6060), `renderRulesTab` (Z. 6163), `bindEvents` (Z. 6543), `boot` (Z. 7598)
