@@ -21,14 +21,25 @@ import {
   getFifoRuleDisplayTitle,
   getInitials,
   buildPlayerShortCodes,
-  escapeHtml
-} from "./data.js?v=20261223l";
+  escapeHtml,
+  toArray
+} from "./data.js?v=20261223p";
+
+function syncConfirmBodyModalLock() {
+  const isOpen = (id) => {
+    const el = document.getElementById(id);
+    return Boolean(el && !el.classList.contains("hidden"));
+  };
+  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || Boolean(document.getElementById("confirm-overlay"));
+  document.body.classList.toggle("modal-open", anyOpen);
+}
 
 let activeConfirmResolve = null;
 
 export function closeConfirmOverlay(result = false) {
   const el = document.getElementById("confirm-overlay");
   if (el) el.remove();
+  syncConfirmBodyModalLock();
   document.removeEventListener("keydown", onConfirmKeydown);
   if (activeConfirmResolve) {
     const resolve = activeConfirmResolve;
@@ -79,6 +90,7 @@ export function confirmAction({
 
     document.addEventListener("keydown", onConfirmKeydown);
     document.body.appendChild(overlay);
+    syncConfirmBodyModalLock();
     const focusTarget = overlay.querySelector(danger ? '[data-confirm="no"]' : '[data-confirm="yes"]');
     if (focusTarget) focusTarget.focus();
   });
@@ -101,7 +113,7 @@ export function openPlayerPickerModal({
     throw new TypeError("openPlayerPickerModal benötigt openModal und closeModal.");
   }
 
-  const candidates = getRoomPlayersArray(room).filter((player) => !excludeIds.includes(player.id));
+  const candidates = getRoomPlayersArray(room).filter((player) => !player.removed && !player.paused && !excludeIds.includes(player.id));
   if (!candidates.length) {
     openModal({
       title,
@@ -177,14 +189,23 @@ function getWheelViolationOptions(state) {
   const seenKeys = new Set();
   const activeItems = activeRules
     .filter(Boolean)
-    .map((rule) => {
+    .map((rule, idx) => {
       const ruleId = rule.ruleId || rule.id;
       const definition = FIFO_RULES.find((item) => item.id === ruleId) || null;
-      const key = `fifo:${definition?.id || ruleId || "legacy"}`;
+      const baseId = definition?.id || ruleId || "legacy";
+      let instanceKey = null;
+      if (definition?.repeatable) {
+        const tabuArr = toArray(rule.tabuWords);
+        const textFallback = tabuArr.length > 0
+          ? tabuArr.map((w) => String(w || "").trim().toLowerCase()).filter(Boolean).sort().join(",")
+          : String(rule.customText || "").trim().toLowerCase().replace(/\s+/g, " ");
+        instanceKey = rule.uid || textFallback || String(idx);
+      }
+      const key = instanceKey ? `fifo:${baseId}:${instanceKey}` : `fifo:${baseId}`;
       if (seenKeys.has(key)) return null;
       seenKeys.add(key);
       return {
-        value: `active:${definition?.id || ruleId || "legacy"}`,
+        value: instanceKey ? `active:${baseId}:${instanceKey}` : `active:${baseId}`,
         label: getFifoRuleDisplayTitle(rule),
         ruleKey: key,
         kind: "wheel",
@@ -213,7 +234,8 @@ export function openReportViolationModal({
   runSafeAction,
   hasActiveYellowCard,
   bookCourtHistoryEntry,
-  triggerWheelCourtCase
+  triggerWheelCourtCase,
+  preselectedPlayerId = null
 } = {}) {
   if (
     !state ||
@@ -230,6 +252,10 @@ export function openReportViolationModal({
 
   const players = getRoomPlayersArray().filter((player) => !player.removed && !player.paused);
   const directOnly = state.room?.settings?.petzMode === "direct_only";
+  if (state.room?.settings?.petzMode === "off") {
+    showToast?.("Petzen ist in diesem Raum deaktiviert.", "error");
+    return;
+  }
   if (!players.length) {
     openModal({
       title: directOnly ? "Verstoß melden (Direkt-Entscheidung)" : "Verstoß melden (Glücksrad)",
@@ -242,13 +268,13 @@ export function openReportViolationModal({
   const initialHoleId = getCurrentRuleHoleId(state.room);
   const currentHole = state.room?.holes?.[initialHoleId];
   const holeLabel = currentHole
-    ? `Loch ${currentHole.number ?? currentHole.order}: ${currentHole.name}`
+    ? `Loch ${currentHole.order ?? currentHole.number}: ${currentHole.name}`
     : "Vor Turnierstart";
 
   const { activeItems, presetItems } = getWheelViolationOptions(state);
   const allItems = [...activeItems, ...presetItems];
   const playerOptions = players
-    .map((player) => `<option value="${escapeHtml(player.id)}">${escapeHtml(player.name)}${hasActiveYellowCard(player.id) ? " (🟡 Gelbe Karte)" : ""}</option>`)
+    .map((player) => `<option value="${escapeHtml(player.id)}" ${preselectedPlayerId && player.id === preselectedPlayerId ? "selected" : ""}>${escapeHtml(player.name)}${hasActiveYellowCard(player.id) ? " (🟡 Gelbe Karte)" : ""}</option>`)
     .join("");
 
   const activeGroup = activeItems.length
@@ -277,8 +303,8 @@ export function openReportViolationModal({
       <select id="report-reason" class="input">${activeGroup}${presetGroup}</select>
 
       <div id="report-note-wrap" style="display:none;margin-top:10px;">
-        <label class="field-label" for="report-note">Kurze Beschreibung (Pflichtfeld)</label>
-        <input id="report-note" type="text" class="input" maxlength="80" placeholder="z. B. Falsche Hand beim Trinken" />
+        <label class="field-label" for="report-note">Kurze Beschreibung (optional)</label>
+        <input id="report-note" type="text" class="input" maxlength="80" placeholder="Optional: kurz beschreiben (sonst am Tisch klären)" />
       </div>
 
       <div id="report-limit-box" class="report-status-box mt-2"></div>
@@ -301,32 +327,36 @@ export function openReportViolationModal({
     const picked = allItems.find((item) => item.value === reasonEl?.value) || null;
     const note = noteEl?.value?.trim() || "";
     const effectiveRuleKey = picked?.requiresNote
-      ? (note ? `custom:${note.toLowerCase().replace(/\s+/g, " ")}` : null)
+      ? (note ? `custom:${note.toLowerCase().replace(/\s+/g, " ")}` : "preset:other_wheel")
       : (picked?.ruleKey || null);
     const count = target && effectiveRuleKey
       ? countPlayerRuleViolationsAtHole(state.room, target.id, effectiveRuleKey, holeId)
       : 0;
     const limitReached = Boolean(effectiveRuleKey && count >= MAX_VIOLATIONS_PER_RULE_PER_HOLE);
-    const missingNote = Boolean(picked?.requiresNote && !note);
+    const missingNote = false;
     const yellowActive = target ? hasActiveYellowCard(target.id) : false;
     return { target, picked, note, effectiveRuleKey, count, limitReached, missingNote, yellowActive, holeId };
   };
 
   const syncReportState = () => {
     const sel = getSelectionState();
+    const curHole = sel.holeId ? state.room?.holes?.[sel.holeId] : null;
+    const dynHoleLabel = curHole
+      ? `Loch ${curHole.order ?? curHole.number}: ${curHole.name}`
+      : "Vor Turnierstart";
     if (noteWrap) noteWrap.style.display = sel.picked?.requiresNote ? "block" : "none";
     if (limitBox) {
       limitBox.classList.remove("is-limit", "is-yellow");
       if (sel.limitReached) {
         limitBox.classList.add("is-limit");
-        limitBox.innerHTML = `<strong>Limit erreicht (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})</strong> · ${escapeHtml(holeLabel)}: Dieser Spieler darf für diese Regel hier nicht erneut bestraft werden.`;
+        limitBox.innerHTML = `<strong>Limit erreicht (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})</strong> · ${escapeHtml(dynHoleLabel)}: Dieser Spieler darf für diese Regel hier nicht erneut bestraft werden.`;
       } else if (sel.missingNote) {
         limitBox.textContent = "Bitte gib eine kurze Beschreibung für den sonstigen Verstoß ein.";
       } else if (sel.yellowActive) {
         limitBox.classList.add("is-yellow");
-        limitBox.innerHTML = `<strong>🟡 Gelbe Karte aktiv</strong> → direkt +2 Punkte statt ${directOnly ? "Direkt-Entscheidung" : "Rad"} · ${escapeHtml(holeLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
+        limitBox.innerHTML = `<strong>🟡 Gelbe Karte aktiv</strong> → direkt +2 Punkte statt ${directOnly ? "Direkt-Entscheidung" : "Rad"} · ${escapeHtml(dynHoleLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
       } else {
-        limitBox.textContent = `${holeLabel} · Verstöße für diese Regel: ${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE}`;
+        limitBox.textContent = `${dynHoleLabel} · Verstöße für diese Regel: ${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE}`;
       }
     }
     if (submitBtn) {
@@ -344,7 +374,7 @@ export function openReportViolationModal({
     const sel = getSelectionState();
     if (!sel.target || !sel.picked || sel.limitReached || sel.missingNote) return;
 
-    const label = sel.picked.requiresNote ? sel.note : sel.picked.label;
+    const label = sel.picked.requiresNote ? (sel.note || "Sonstiger Verstoß") : sel.picked.label;
     const confirmed = await confirmAction({
       title: sel.yellowActive ? "Gelbe Karte aktiv" : directOnly ? "Verstoß melden?" : "Gerichts-Alarm starten?",
       message: sel.yellowActive
@@ -358,37 +388,42 @@ export function openReportViolationModal({
     });
     if (!confirmed) return;
 
-    const submitHoleId = getCurrentRuleHoleId(state.room);
-    const latestCount = countPlayerRuleViolationsAtHole(state.room, sel.target.id, sel.effectiveRuleKey, submitHoleId);
-    if (sel.effectiveRuleKey && latestCount >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
+    const latestSel = getSelectionState();
+    if (!latestSel.target || !latestSel.picked) {
       syncReportState();
       return;
     }
+    if (latestSel.effectiveRuleKey && latestSel.count >= MAX_VIOLATIONS_PER_RULE_PER_HOLE) {
+      showToast?.("2×-Limit für diese Regel an diesem Loch inzwischen erreicht.", "error");
+      syncReportState();
+      return;
+    }
+    const latestLabel = latestSel.picked.requiresNote ? (latestSel.note || "Sonstiger Verstoß") : latestSel.picked.label;
 
     if (state.online === false) {
       showToast?.("Keine Verbindung – Verstoß konnte nicht gesendet werden.", "error");
       return;
     }
     const saved = await runSafeAction(submitBtn, async () => {
-      return sel.yellowActive
+      return latestSel.yellowActive
         ? await bookCourtHistoryEntry({
-            playerId: sel.target.id,
-            playerName: sel.target.name,
-            reason: `${label} (Gelbe Karte)`,
+            playerId: latestSel.target.id,
+            playerName: latestSel.target.name,
+            reason: `${latestLabel} (Gelbe Karte)`,
             kind: "yellow_card_hit",
             points: 2,
             handicap: 0,
             clearsYellowCard: true,
-            ruleKey: sel.effectiveRuleKey,
-            holeId: submitHoleId
+            ruleKey: latestSel.effectiveRuleKey,
+            holeId: latestSel.holeId
           })
         : await triggerWheelCourtCase({
-            targetId: sel.target.id,
-            targetName: sel.target.name,
-            reason: label,
+            targetId: latestSel.target.id,
+            targetName: latestSel.target.name,
+            reason: latestLabel,
             kind: "wheel",
-            ruleKey: sel.effectiveRuleKey,
-            holeId: submitHoleId
+            ruleKey: latestSel.effectiveRuleKey,
+            holeId: latestSel.holeId
           });
     }, "Verstoß konnte nicht gespeichert werden. Bitte erneut versuchen.",
     (error) => showToast?.(error?.message || "Verstoß konnte nicht gespeichert werden.", "error"));
@@ -403,7 +438,8 @@ export function openFixedPenaltyModal({
   closeModal,
   showToast,
   runSafeAction,
-  bookCourtHistoryEntry
+  bookCourtHistoryEntry,
+  preselectedPlayerId = null
 } = {}) {
   if (
     typeof getRoomPlayersArray !== "function" ||
@@ -417,6 +453,10 @@ export function openFixedPenaltyModal({
 
   const players = getRoomPlayersArray().filter((player) => !player.removed);
   const directOnly = state?.room?.settings?.petzMode === "direct_only";
+  if (state?.room?.settings?.fixPenaltiesEnabled === false) {
+    showToast?.("Fix-Strafen sind in diesem Raum deaktiviert.", "error");
+    return;
+  }
   if (!players.length) {
     openModal({
       title: directOnly ? "Fix-Strafe buchen (direkt)" : "Fix-Strafe buchen (kein Rad)",
@@ -430,11 +470,11 @@ export function openFixedPenaltyModal({
     bodyHtml: `
       <div class="text-xs dim" style="margin-bottom:12px;">
         Wird direkt ${directOnly ? "ohne Alarm" : "ohne Alarm und ohne Glücksrad"} in der Gerichts-Historie verbucht.
-        <br />Hinweis: Volles Glas verschüttet (Deckel + 3), absichtlich umgeworfen (Deckel + 3) und Kulanz-Skip (Deckel) ersetzen den Loch-Score — das setzt du über <strong>„Admin: Score ändern“</strong> am Loch.
+        <br />Hinweis: Volles Glas verschüttet (Deckel + 3), absichtlich umgeworfen (Deckel + 3) und Kulanz-Skip (Deckel) ersetzen den Loch-Score — das setzt du über einen Tipp auf den <strong>Spieler-Kreis am Loch → „Score setzen / korrigieren“</strong>.
       </div>
       <label class="field-label" for="fixed-player">Spieler</label>
       <select id="fixed-player" class="input">
-        ${players.map((player) => `<option value="${escapeHtml(player.id)}">${escapeHtml(player.name)}${player.paused ? " (pausiert)" : ""}</option>`).join("")}
+        ${players.map((player) => `<option value="${escapeHtml(player.id)}" ${preselectedPlayerId && player.id === preselectedPlayerId ? "selected" : ""}>${escapeHtml(player.name)}${player.paused ? " (pausiert)" : ""}</option>`).join("")}
       </select>
 
       <label class="field-label" for="fixed-type" style="margin-top:10px;">Fix-Strafe</label>
@@ -465,9 +505,13 @@ export function openFixedPenaltyModal({
     });
     if (!confirmed) return;
 
+    if (state?.online === false) {
+      showToast?.("Keine Verbindung – Fix-Strafe konnte nicht gespeichert werden.", "error");
+      return;
+    }
     const submitHoleId = state?.room ? getCurrentRuleHoleId(state.room) : "pre_game";
     const submitBtn = document.getElementById("fixed-submit-btn");
-    const savePromise = runSafeAction(submitBtn, () => bookCourtHistoryEntry({
+    const saved = await runSafeAction(submitBtn, () => bookCourtHistoryEntry({
         playerId: target.id,
         playerName: target.name,
         reason: penalty.label,
@@ -478,10 +522,7 @@ export function openFixedPenaltyModal({
         holeId: submitHoleId
       }), "Fix-Strafe konnte nicht gespeichert werden. Bitte erneut versuchen.",
       (error) => showToast?.(error?.message || "Fix-Strafe konnte nicht gespeichert werden.", "error"));
-    if (state?.online === false) {
-      closeModal();
-      void savePromise;
-    } else if (await savePromise) closeModal();
+    if (saved) closeModal();
   });
 }
 
@@ -501,20 +542,27 @@ export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, 
   let activeAssigned = false;
   const html = steps
     .map((s) => {
-      let cls = "step-pill";
+      const isStage3Cards = s.key === "cards" && cardsEnabled;
+      let cls = "step-node";
       if (s.done) {
         cls += " is-done";
-      } else if (!activeAssigned && (s.key !== "cards" || !cardsEnabled)) {
+      } else if (isStage3Cards) {
+        cls += " is-stage3";
+      } else if (!activeAssigned && !evaluated) {
         cls += " is-active";
         activeAssigned = true;
+      } else {
+        cls += " is-upcoming";
       }
-      return s.key === "cards" && cardsEnabled
-        ? `<button type="button" class="${cls} step-pill-btn" data-action="cards-stage3-hint" title="Wird in Etappe 3 ergänzt">${escapeHtml(s.label)}</button>`
-        : `<div class="${cls}">${escapeHtml(s.label)}</div>`;
+      const dot = s.done ? "✓" : "";
+      const inner = `<span class="step-dot" aria-hidden="true">${dot}</span><span class="step-label">${escapeHtml(s.label)}</span>`;
+      return isStage3Cards
+        ? `<button type="button" class="${cls} step-node-btn" data-action="cards-stage3-hint" title="Wird in Etappe 3 ergänzt">${inner}</button>`
+        : `<div class="${cls}">${inner}</div>`;
     })
     .join("");
 
-  return `<div class="step-bar" aria-label="Ablauf am Loch">${html}</div>`;
+  return `<div class="step-bar${evaluated ? " is-evaluated" : ""}" aria-label="Ablauf am Loch">${html}</div>`;
 }
 
 /* =========================================================
@@ -531,7 +579,7 @@ export function computePlayerMapPositions(room, holes = []) {
   const transitClusters = new Map();
   const beforeStart = [];
 
-  const currentOpenHole = holes.find((h) => !h.evaluated) || holes[holes.length - 1] || null;
+  const currentOpenHole = holes.find((h) => !h.evaluated) || null;
   const notCheckedInCurrent = [];
 
   for (const p of activePlayers) {
@@ -540,7 +588,8 @@ export function computePlayerMapPositions(room, holes = []) {
     for (let i = 0; i < holes.length; i += 1) {
       const h = holes[i];
       const hasCheckIn = Boolean(h.checkIns?.[p.id]);
-      const hasLocked = Boolean(h.scores?.[p.id]?.locked);
+      const sc = h.scores?.[p.id];
+      const hasLocked = Boolean(sc && typeof sc === "object" && sc.locked !== false);
       if (hasCheckIn || hasLocked) {
         latestIdx = i;
         latestLocked = hasLocked;
@@ -554,17 +603,18 @@ export function computePlayerMapPositions(room, holes = []) {
     };
 
     if (currentOpenHole) {
+      const curSc = currentOpenHole.scores?.[p.id];
       const checkedCurrent = Boolean(
-        currentOpenHole.checkIns?.[p.id] || currentOpenHole.scores?.[p.id]?.locked
+        currentOpenHole.checkIns?.[p.id] || (curSc && typeof curSc === "object" && curSc.locked !== false)
       );
       if (!checkedCurrent) {
         let statusLabel = "noch nicht gestartet";
         if (latestIdx >= 0) {
           const lh = holes[latestIdx];
           if (lh.evaluated && latestIdx < holes.length - 1) {
-            statusLabel = `unterwegs → L${holes[latestIdx + 1].order}`;
+            statusLabel = `unterwegs → L${holes[latestIdx + 1].order ?? holes[latestIdx + 1].number ?? ""}`;
           } else {
-            statusLabel = `noch an L${lh.order}`;
+            statusLabel = `noch an L${lh.order ?? lh.number ?? ""}`;
           }
         }
         notCheckedInCurrent.push({ ...baseInfo, statusLabel });
@@ -614,7 +664,7 @@ export function buildPlayerMapStatusStrip(room, holes, myPid) {
 
   const atCurrent = pos.holeClusters.get(current.id)?.players || [];
   const inTransit = pos.transitClusters.flatMap((t) =>
-    t.players.map((p) => ({ ...p, toOrder: t.toHole.order }))
+    t.players.map((p) => ({ ...p, toOrder: t.toHole.order ?? t.toHole.number ?? "" }))
   );
 
   const renderName = (p, extra = "") => {
@@ -622,11 +672,12 @@ export function buildPlayerMapStatusStrip(room, holes, myPid) {
     const mark = p.status === "locked" ? " ✓" : "";
     return `<span class="map-status-pill ${p.status === "locked" ? "is-locked" : p.status === "transit" ? "is-transit" : p.status === "pending" ? "is-pending" : "is-checked"} ${isMe ? "is-me" : ""}">${escapeHtml(p.name)}${mark}${extra ? ` ${escapeHtml(extra)}` : ""}</span>`;
   };
+  const currentNum = current.order ?? current.number ?? "";
 
   return `
     <div class="map-status-strip">
       <div class="map-status-group">
-        <span class="map-status-label">📍 L${escapeHtml(String(current.order))} eingecheckt (${atCurrent.length}):</span>
+        <span class="map-status-label">📍 L${escapeHtml(String(currentNum))} eingecheckt (${atCurrent.length}):</span>
         <div class="map-status-pills">
           ${atCurrent.length ? atCurrent.map((p) => renderName(p)).join("") : `<span class="text-xs dim">noch niemand</span>`}
         </div>
@@ -641,7 +692,7 @@ export function buildPlayerMapStatusStrip(room, holes, myPid) {
       ` : ""}
       ${pos.notCheckedInCurrent.length ? `
         <div class="map-status-group">
-          <span class="map-status-label">⏳ Noch offen für L${escapeHtml(String(current.order))} (${pos.notCheckedInCurrent.length}):</span>
+          <span class="map-status-label">⏳ Noch offen für L${escapeHtml(String(currentNum))} (${pos.notCheckedInCurrent.length}):</span>
           <div class="map-status-pills">
             ${pos.notCheckedInCurrent.map((p) => renderName({ ...p, status: "pending" })).join("")}
           </div>
@@ -769,20 +820,19 @@ export function buildCourseSvg(holes, viewedHoleId, myPid, room = null, opts = {
   const width = 600;
   const padX = 62;
   const count = holes.length;
-  const rowHeight = count > 6 ? 108 : 114;
+  const rowHeight = count > 6 ? 94 : 100;
   const rows = Math.ceil(count / 4);
-  const height = Math.max(146, rows * rowHeight + 30);
+  const height = Math.max(124, rows * rowHeight + 20);
 
   const points = holes.map((h, i) => {
     const row = Math.floor(i / 4);
     const colRaw = i % 4;
-    const colsInRow = Math.min(4, count - row * 4);
     const usableW = width - padX * 2;
-    const stepX = colsInRow > 1 ? usableW / (colsInRow - 1) : 0;
-    const col = row % 2 === 0 ? colRaw : (colsInRow - 1 - colRaw);
-    const x = colsInRow === 1 ? width / 2 : padX + col * stepX;
-    const wave = row % 2 === 0 ? (colRaw % 2 === 0 ? -10 : 12) : (colRaw % 2 === 0 ? 12 : -10);
-    const y = 64 + row * rowHeight + wave;
+    const stepX = usableW / 3;
+    const col = row % 2 === 0 ? colRaw : 3 - colRaw;
+    const x = count === 1 ? width / 2 : padX + col * stepX;
+    const wave = row % 2 === 0 ? (colRaw % 2 === 0 ? -9 : 11) : (colRaw % 2 === 0 ? 11 : -9);
+    const y = 52 + row * rowHeight + wave;
     return { x, y, hole: h };
   });
 
@@ -864,6 +914,7 @@ const holeMarkers = new Map();
 let routePolyline = null;
 let gpsMarker = null;
 let currentPinHandler = null;
+let currentHoleClickHandler = null;
 let hasAutoFitted = false;
 let attemptedAutoLocate = false;
 let invalidateSizeTimer = null;
@@ -922,6 +973,7 @@ export function resetLeafletSession() {
   routePolyline = null;
   gpsMarker = null;
   currentPinHandler = null;
+  currentHoleClickHandler = null;
   hasAutoFitted = false;
   attemptedAutoLocate = false;
 }
@@ -963,6 +1015,7 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, currentOpenHol
   if (!isLeafletAvailable() || !slotEl) return false;
   const L = window.L;
   currentPinHandler = onMapClick;
+  currentHoleClickHandler = onHoleClick;
 
   if (!leafletContainer) {
     leafletContainer = document.createElement("div");
@@ -1028,26 +1081,25 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, currentOpenHol
       h.id === expandedHoleId
     );
     let record = holeMarkers.get(h.id);
+    const holeNum = h.order ?? h.number ?? "";
     const tooltip = isLockedForUser
-      ? `Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)} (noch nicht live)`
-      : `Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}`;
+      ? `Loch ${escapeHtml(String(holeNum))}: ${escapeHtml(h.name)} (noch nicht live)`
+      : `Loch ${escapeHtml(String(holeNum))}: ${escapeHtml(h.name)}`;
     const iconSignature = `${icon.options.html}|${icon.options.iconSize.join(",")}|${isLockedForUser}`;
     if (!record) {
-      const marker = L.marker([h.lat, h.lng], { icon, interactive: !isLockedForUser, opacity: isLockedForUser ? 0.48 : 1 }).addTo(markersLayer);
+      const marker = L.marker([h.lat, h.lng], { icon, interactive: true, opacity: isLockedForUser ? 0.48 : 1 }).addTo(markersLayer);
       marker.bindTooltip(tooltip, { direction: "top", offset: [0, -14] });
       marker.on("click", () => {
-        if (!isLockedForUser && typeof onHoleClick === "function") onHoleClick(h.id);
+        const currentRec = holeMarkers.get(h.id);
+        if (currentRec?.isLockedForUser) return;
+        if (typeof currentHoleClickHandler === "function") currentHoleClickHandler(h.id);
       });
       holeMarkers.set(h.id, { marker, iconSignature, tooltip, isLockedForUser });
     } else {
       const marker = record.marker;
       marker.setLatLng([h.lat, h.lng]);
       marker.setOpacity(isLockedForUser ? 0.48 : 1);
-      if (record.isLockedForUser !== isLockedForUser) {
-        marker.options.interactive = !isLockedForUser;
-        if (marker._icon) marker._icon.style.pointerEvents = isLockedForUser ? "none" : "";
-        record.isLockedForUser = isLockedForUser;
-      }
+      record.isLockedForUser = isLockedForUser;
       if (record.iconSignature !== iconSignature) {
         marker.setIcon(icon);
         record.iconSignature = iconSignature;
@@ -1124,7 +1176,7 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, currentOpenHol
         lat: hole.lat,
         lng: hole.lng,
         icon,
-        popupHtml: `<div style="font-size:12px;"><strong>Loch ${escapeHtml(String(hole.order))}: ${escapeHtml(hole.name)}</strong>${listHtml}</div>`,
+        popupHtml: `<div style="font-size:12px;"><strong>Loch ${escapeHtml(String(hole.order ?? hole.number ?? ""))}: ${escapeHtml(hole.name)}</strong>${listHtml}</div>`,
         tooltipHtml: players.map((p) => escapeHtml(p.name)).join(", "),
         zIndexOffset: 500
       });
@@ -1151,8 +1203,8 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, currentOpenHol
         lat,
         lng,
         icon,
-        popupHtml: `<div style="font-size:12px;"><strong>🚶 Unterwegs → Loch ${escapeHtml(String(toHole.order))}</strong>${listHtml}</div>`,
-        tooltipHtml: `Unterwegs → L${escapeHtml(String(toHole.order))}: ${players.map((p) => escapeHtml(p.name)).join(", ")}`,
+        popupHtml: `<div style="font-size:12px;"><strong>🚶 Unterwegs → Loch ${escapeHtml(String(toHole.order ?? toHole.number ?? ""))}</strong>${listHtml}</div>`,
+        tooltipHtml: `Unterwegs → L${escapeHtml(String(toHole.order ?? toHole.number ?? ""))}: ${players.map((p) => escapeHtml(p.name)).join(", ")}`,
         zIndexOffset: 550
       });
     });

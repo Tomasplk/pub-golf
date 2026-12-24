@@ -99,7 +99,7 @@ export const BASIC_RULES = [
   {
     nr: 2,
     title: "Deckel & Aufgeben (Skip)",
-    text: "Maximaler Trink-Score ist der Deckel. Aufgeben (Skip) ersetzt den Loch-Score fix durch Deckel + 3. Bei mündlicher Entscheidung darf der Admin einen separaten Kulanz-Skip (Deckel) vergeben."
+    text: "Maximaler Trink-Score ist der Deckel. Aufgeben (Skip) ersetzt den Loch-Score fix durch Deckel + 3. Bei mündlicher Entscheidung darf der Admin einen separaten Kulanz-Skip (Deckel) vergeben. Zu spät am Loch (Admin-Menü): fix +1."
   },
   {
     nr: 3,
@@ -150,8 +150,8 @@ export const WHEEL_VIOLATION_PRESETS = [
   },
   {
     id: "other_wheel",
-    label: "Sonstiger Verstoß (Glücksrad)…",
-    hint: "Kurzen Grund eingeben",
+    label: "Sonstiger Verstoß…",
+    hint: "Optional: kurz beschreiben",
     kind: "wheel",
     requiresNote: true
   }
@@ -233,7 +233,7 @@ export const FIFO_RULES = [
     isLanguage: true,
     special: "tabu",
     repeatable: true,
-    short: "3–4 verbotene Alltagswörter dürfen nicht fallen.",
+    short: "3 verbotene Alltagswörter (oder 1–4 eigene) dürfen nicht fallen.",
     detail: "Wer eines der aktiven Tabu-Wörter laut sagt, wird sofort gepetzt."
   },
   {
@@ -311,8 +311,8 @@ export const FIFO_RULES = [
     title: "Doppel-Anstoßen",
     category: "social",
     isLanguage: false,
-    short: "Vor jedem Schluck kurz anstoßen.",
-    detail: "Ein kurzer Anstoß genügt; niemand muss dafür extra trinken."
+    short: "Vor jedem Schluck zweimal anstoßen.",
+    detail: "Ein kurzes doppeltes Anstoßen genügt; niemand muss dafür extra trinken."
   },
   {
     id: "flight_clearance",
@@ -477,27 +477,37 @@ export function getFifoRuleDisplayTitle(ruleInstance) {
   return def?.title || ruleInstance.title || `Frühere Regel (${String(ruleInstance.ruleId || "unbekannt")})`;
 }
 
+export function toArray(val) {
+  if (Array.isArray(val)) return val.filter((v) => v !== undefined && v !== null);
+  if (val && typeof val === "object") return Object.values(val).filter((v) => v !== undefined && v !== null);
+  return [];
+}
+
 export function isCustomRuleTextActive(room, ruleId, rawText) {
   const normalizeTabuList = (val) => {
-    const parts = Array.isArray(val) ? val : String(val || "").split(",");
-    return parts
-      .map((w) => String(w || "").trim().toLowerCase().replace(/\s+/g, " "))
-      .filter(Boolean)
-      .join(", ");
+    const parts = Array.isArray(val) || (val && typeof val === "object")
+      ? toArray(val)
+      : String(val || "").split(/[,;\n]+/);
+    return [...new Set(
+      parts
+        .map((w) => String(w || "").trim().toLowerCase().replace(/\s+/g, " "))
+        .filter(Boolean)
+    )].sort().join(", ");
   };
   const target = ruleId === "tabu_words" ? normalizeTabuList(rawText) : normalizeRuleText(rawText);
   if (!target) return false;
-  const activeRaw = room?.fifo?.active || [];
-  const activeList = Array.isArray(activeRaw) ? activeRaw : Object.values(activeRaw);
+  const activeList = toArray(room?.fifo?.active);
   const queued = room?.queuedRule || null;
   const checkList = queued ? [...activeList, queued] : activeList;
   return checkList.some((entry) => {
     if (!entry) return false;
-    if (ruleId === "custom_rule" && entry.ruleId === "custom_rule") {
+    const entryRuleId = entry.ruleId ?? entry.id;
+    if (ruleId === "custom_rule" && entryRuleId === "custom_rule") {
       return normalizeRuleText(entry.customText) === target;
     }
-    if (ruleId === "tabu_words" && entry.ruleId === "tabu_words") {
-      const source = Array.isArray(entry.tabuWords) ? entry.tabuWords : entry.customText;
+    if (ruleId === "tabu_words" && entryRuleId === "tabu_words") {
+      const tabuArr = toArray(entry.tabuWords);
+      const source = tabuArr.length > 0 ? tabuArr : entry.customText;
       return normalizeTabuList(source) === target;
     }
     return false;
@@ -640,8 +650,13 @@ export function calcHoleDrinkScore({ actualSips, preloadApplied = 0, par, deckel
   const basePar = Math.max(1, Number(par) || 3);
   const baseDeckel = Math.max(1, Number(deckel) || 3);
   const shot = isShotHole(drinkCategory, basePar);
+  const cleanSips = Math.max(0, Number(actualSips) || 0);
+  const cleanPreload = Math.max(0, Number(preloadApplied) || 0);
+  if (cleanSips === 0 && !shot) {
+    return Math.min(baseDeckel, cleanPreload);
+  }
   const effectivePar = hasGegenwind && !shot && basePar > 1 ? basePar - 1 : basePar;
-  const effectiveSips = Math.max(0, Number(actualSips) || 0) + Math.max(0, Number(preloadApplied) || 0);
+  const effectiveSips = cleanSips + cleanPreload;
   const floor = shot ? 0 : -3;
   return Math.min(baseDeckel, Math.max(floor, effectiveSips - effectivePar));
 }
@@ -751,17 +766,15 @@ export function computeShiftedBuckets(player) {
   const afterWheelRaw = (Number(oldAfter.wheelHandicap) || 0) + wheelOverflowFromNext;
   const pendingWheel = Math.min(1, afterWheelRaw);
   const pendingAfterWheel = Math.max(0, afterWheelRaw - 1);
-  const nextHistoryIds = Array.isArray(oldNext.wheelHandicapHistoryIds) ? oldNext.wheelHandicapHistoryIds : [];
-  const previousAfterHistoryIds = Array.isArray(oldAfter.wheelHandicapHistoryIds) ? oldAfter.wheelHandicapHistoryIds : [];
+  const nextHistoryIds = toArray(oldNext.wheelHandicapHistoryIds);
+  const previousAfterHistoryIds = toArray(oldAfter.wheelHandicapHistoryIds);
   const activeHistoryIds = nextHistoryIds.slice(0, activeWheel);
   const overflowHistoryIds = nextHistoryIds.slice(activeWheel);
   const afterHistoryIds = [
-    ...previousAfterHistoryIds,
-    ...overflowHistoryIds
+    ...overflowHistoryIds,
+    ...previousAfterHistoryIds
   ];
-  const cardBlockedHistoryIds = Array.isArray(oldNext.cardBlockedHistoryIds)
-    ? [...oldNext.cardBlockedHistoryIds]
-    : [];
+  const cardBlockedHistoryIds = toArray(oldNext.cardBlockedHistoryIds);
 
   return {
     activeThisHole: {
@@ -798,7 +811,7 @@ export function updateWheelHandicapBuckets(player, historyId, { remove = false, 
   for (const name of bucketNames) {
     nextPlayer[name] = {
       ...(player?.[name] || {}),
-      wheelHandicapHistoryIds: [...(player?.[name]?.wheelHandicapHistoryIds || [])]
+      wheelHandicapHistoryIds: toArray(player?.[name]?.wheelHandicapHistoryIds)
     };
   }
 
@@ -810,6 +823,17 @@ export function updateWheelHandicapBuckets(player, historyId, { remove = false, 
     const bucket = nextPlayer[targetBucket];
     bucket.wheelHandicap = Math.max(0, (Number(bucket.wheelHandicap) || 0) - 1);
     bucket.wheelHandicapHistoryIds = bucket.wheelHandicapHistoryIds.filter((id) => id !== historyId);
+    if (
+      targetBucket === "pendingNextHole" &&
+      (Number(bucket.wheelHandicap) || 0) < 1 &&
+      (Number(nextPlayer.pendingAfterNext?.wheelHandicap) || 0) > 0
+    ) {
+      const afterIds = nextPlayer.pendingAfterNext.wheelHandicapHistoryIds;
+      const promotedId = afterIds.shift();
+      nextPlayer.pendingAfterNext.wheelHandicap = Math.max(0, (Number(nextPlayer.pendingAfterNext.wheelHandicap) || 0) - 1);
+      bucket.wheelHandicap = (Number(bucket.wheelHandicap) || 0) + 1;
+      if (promotedId) bucket.wheelHandicapHistoryIds.push(promotedId);
+    }
     return { player: nextPlayer, targetBucket, changed: true };
   }
 
@@ -906,8 +930,14 @@ export function buildPlayerShortCodes(players) {
   const map = {};
 
   for (const p of sorted) {
-    const baseRaw = getInitials(p.name).toUpperCase().replace(/[^A-ZÄÖÜ0-9]/g, "");
-    const letters = String(p.name || "").toUpperCase().replace(/[^A-ZÄÖÜ0-9]/g, "");
+    const norm = (str) => String(str || "")
+      .replace(/ß/gi, "SS")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "");
+    const baseRaw = norm(getInitials(p.name));
+    const letters = norm(p.name);
     const first = letters[0] || baseRaw[0] || "P";
     const base = (baseRaw.length >= 2 ? baseRaw.slice(0, 2) : (first + (letters[1] || "P"))).toUpperCase();
 
@@ -948,7 +978,7 @@ export function getSortedHoles(room) {
   const map = room?.holes || {};
   return Object.entries(map)
     .map(([id, data]) => ({ id, ...(data || {}) }))
-    .sort((a, b) => (a.number ?? a.order ?? 999) - (b.number ?? b.order ?? 999));
+    .sort((a, b) => (a.order ?? a.number ?? 999) - (b.order ?? b.number ?? 999));
 }
 
 export function getCurrentRuleHoleId(room) {
@@ -965,12 +995,13 @@ export function getCurrentRuleHoleId(room) {
 
 export function countPlayerRuleViolationsAtHole(room, playerId, ruleKey, holeId) {
   if (!room || !playerId || !ruleKey || !holeId) return 0;
-  const historyMap = room?.court?.history || {};
+  const historyMap = room?.court?.history || room?.courtHistory || {};
   let count = 0;
 
   for (const entry of Object.values(historyMap)) {
     if (!entry || entry.undone) continue;
     if (entry.resolutionType === "fixed" || entry.kind === "fixed") continue;
+    if (entry.resolutionType === "free" || entry.sliceId === "freispruch" || entry.sliceId === "d_free") continue;
     const entryPid = entry.accusedId || entry.playerId;
     if (entryPid === playerId && entry.ruleKey === ruleKey && entry.holeId === holeId) {
       count += 1;
@@ -992,7 +1023,7 @@ export function countPlayerRuleViolationsAtHole(room, playerId, ruleKey, holeId)
 }
 
 export function calcEffectiveScorePreload(score, historyMap = {}) {
-  const ids = Array.isArray(score?.wheelHandicapHistoryIds) ? score.wheelHandicapHistoryIds : [];
+  const ids = toArray(score?.wheelHandicapHistoryIds);
   const inactiveCount = ids.filter((id) => {
     const entry = historyMap instanceof Map ? historyMap.get(id) : historyMap?.[id];
     return !entry || entry.undone;
@@ -1014,11 +1045,14 @@ export function computePlayerScoreBreakdown(room, playerId) {
     .map((hole) => hole.scores?.[playerId] ?? room?.scores?.[hole.id]?.[playerId])
     .filter((entry) => entry && typeof entry === "object" && entry.locked !== false);
   const appliedHandicapIds = new Set(
-    lockedScores.flatMap((entry) => entry.wheelHandicapHistoryIds || [])
+    lockedScores.flatMap((entry) => toArray(entry.wheelHandicapHistoryIds))
+  );
+  const forfeitedHandicapIdsSet = new Set(
+    lockedScores.flatMap((entry) => toArray(entry.forfeitedHandicapIds))
   );
   const pendingHandicapIds = new Set(
     ["activeThisHole", "pendingNextHole", "pendingAfterNext"]
-      .flatMap((bucket) => player[bucket]?.wheelHandicapHistoryIds || [])
+      .flatMap((bucket) => toArray(player[bucket]?.wheelHandicapHistoryIds))
   );
 
   const holeItems = [];
@@ -1049,7 +1083,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
       detail = formatScore(points);
     } else if (entry.effectiveScore != null) {
       points = Number(entry.effectiveScore) || 0;
-      const forfeitedIds = Array.isArray(entry.forfeitedHandicapIds) ? entry.forfeitedHandicapIds : [];
+      const forfeitedIds = toArray(entry.forfeitedHandicapIds);
       const discardedHandicaps = forfeitedIds.filter((id) =>
         historyById.has(id) && !historyById.get(id).undone
       ).length;
@@ -1120,7 +1154,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
     const handicap = Number(
       entry.wheelHandicapAdded ??
       entry.handicap ??
-      (entry.type === "handicap" || entry.outcomeType === "handicap" || entry.outcome === "handicap" ? 1 : 0)
+      (entry.type === "handicap" || entry.outcomeType === "handicap" || entry.outcome === "handicap" || entry.resolutionType === "handicap" ? 1 : 0)
     ) || 0;
 
     if (directPoints !== 0) {
@@ -1147,7 +1181,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
           ? "undone"
           : appliedHandicapIds.has(entry.id)
             ? "in-hole-score"
-            : !pendingHandicapIds.has(entry.id)
+            : forfeitedHandicapIdsSet.has(entry.id) || !pendingHandicapIds.has(entry.id)
               ? "discarded"
               : "pending",
         ts: entry.ts || 0
@@ -1198,8 +1232,8 @@ export function computeStandings(room) {
       let lockedCount = 0;
       let holeInOnes = 0;
       for (const h of holes) {
-        const sc = h.scores?.[p.id];
-        if (sc?.locked) {
+        const sc = h.scores?.[p.id] ?? room?.scores?.[h.id]?.[p.id];
+        if (sc && typeof sc === "object" && sc.locked !== false) {
           lockedCount += 1;
           const scoreItem = breakdown.holeItems.find((item) => item.holeId === h.id);
           const preloadApplied = scoreItem?.preloadApplied ?? sc.preloadApplied;

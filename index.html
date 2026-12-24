@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
-  <link rel="stylesheet" href="./style.css?v=20261223l" />
+  <link rel="stylesheet" href="./style.css?v=20261223p" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -108,7 +108,7 @@
           </div>
           <div class="field">
             <label for="create-pin">4-stellige Admin-PIN</label>
-            <input id="create-pin" class="input input-code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="••••" required />
+            <input id="create-pin" class="input input-code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="new-password" placeholder="••••" required />
             <small class="field-hint">Bleibt auf diesem Gerät gespeichert — nur für Notfall-Übernahme auf anderen Handys.</small>
           </div>
           <label class="checkbox-row">
@@ -129,7 +129,7 @@
           </div>
           <div class="field">
             <label for="host-pin">Admin-PIN (4-stellig)</label>
-            <input id="host-pin" class="input input-code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="••••" required />
+            <input id="host-pin" class="input input-code" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="one-time-code" placeholder="••••" required />
           </div>
           <button type="submit" class="btn btn-primary btn-block mt-1">Host-Rechte auf dieses Gerät laden</button>
         </form>
@@ -161,7 +161,7 @@
         </button>
       </div>
       <div class="header-right">
-        <button type="button" id="btn-drink-info" class="icon-btn" title="Grundregeln & Getränke-Tabelle" aria-label="Grundregeln und Getränke-Tabelle">
+        <button type="button" id="btn-drink-info" class="icon-btn" title="Getränke &amp; Grundregeln" aria-label="Getränke und Grundregeln">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="9" />
             <path d="M12 16v-4" />
@@ -258,7 +258,7 @@
 
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
-  <script src="./config.js?v=20261223l"></script>
-  <script type="module" src="./app.js?v=20261223l"></script>
+  <script src="./config.js?v=20261223p"></script>
+  <script type="module" src="./app.js?v=20261223p"></script>
 </body>
 </html>
