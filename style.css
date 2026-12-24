@@ -600,9 +600,6 @@ h1, h2, h3, h4, p { margin: 0; }
   gap: 8px;
 }
 
-.map-shell.is-collapsed {
-  padding-bottom: 10px;
-}
 
 .map-header-row {
   display: flex;
@@ -2008,7 +2005,6 @@ h1, h2, h3, h4, p { margin: 0; }
   flex-shrink: 0;
 }
 
-/* ===== Gerichts-Historie Undo / Redo ===== */
 /* ===== Scorecard mit Aufschlüsselung ===== */
 .scorecard-wrap {
   overflow-x: auto;

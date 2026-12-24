@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 + Batch A/B/C + Hardening + Mobile-UI (`?v=20261223o`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
+> Stand: Etappe 2 + Batch A/B/C + Hardening + Mobile-UI (`?v=20261223p`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
 
 ## 1. Projektüberblick & Tech-Stack
 
@@ -90,7 +90,7 @@
 - Cache-Busting erfolgt manuell über `?v=...` in `index.html`, `app.js` und `features.js` (beim Ändern immer gemeinsam hochzählen).
 - Wird ein Handicap erst rückgängig gemacht, nachdem das betreffende Loch bereits ausgewertet wurde, rechnet die Scorecard/Breakdown sofort korrekt neu. Bei Admin-Scoreänderung oder -löschung werden Sieger, Loch-Boss und Kronen ausgewerteter Löcher gemeinsam neu abgeglichen.
 
-## 7. Code-Index (Stand `?v=20261223o`)
+## 7. Code-Index (Stand `?v=20261223p`)
 
 - **Dateiumfang:** `index.html` (264 Z.), `style.css` (2909 Z.), `data.js` (1262 Z.), `features.js` (1514 Z.), `app.js` (7815 Z.)
 - **`state` in `app.js` (Z. 124–169):** `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `joinMode`, `rejoinCandidates`, `selectedRejoinPid`, `rejoinCodeChecked`, `backupLinkSession`, `room`, `tab`, `mapMode`, `pinMode`, `online`, `serverTimeOffset`, `expandedHoleId`, `viewedHoleId`, `unlockedPastHoleId`, `isLocatingMap`, `mapSearchQuery`, `mapSearchResults`, `lastEvaluatedSeen`, `initialSnapshotDone`, `courtOpenManual`, `dismissedCaseId`, `dismissedCourtKey`, `lastSeenCaseId`, `lastSeenSpinId`, `lastSeenRespinKey`, `renderedCourtKey`, `showAllFifoPool`, `adminPlayersExpanded`, `scorecardRankingExpanded`, `dismissedRuleDraftId`, `ruleDraftOpenManual`, `lastSeenRuleDraftId`, `selectedRuleDraftOptionId`, `ruleDraftInput`, `renderedRuleDraftKey`

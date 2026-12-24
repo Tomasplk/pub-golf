@@ -13,7 +13,6 @@ import {
   MAX_VIOLATIONS_PER_RULE_PER_HOLE,
   cryptoPick,
   cryptoRandInt,
-  cryptoChance,
   getDrinkMeta,
   getCurrentRuleHoleId,
   countPlayerRuleViolationsAtHole,
@@ -265,11 +264,6 @@ export function openReportViolationModal({
     return;
   }
 
-  const initialHoleId = getCurrentRuleHoleId(state.room);
-  const currentHole = state.room?.holes?.[initialHoleId];
-  const holeLabel = currentHole
-    ? `Loch ${currentHole.order ?? currentHole.number}: ${currentHole.name}`
-    : "Vor Turnierstart";
 
   const { activeItems, presetItems } = getWheelViolationOptions(state);
   const allItems = [...activeItems, ...presetItems];
