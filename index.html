@@ -10,8 +10,9 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Pub Golf Turnier</title>
   <link rel="manifest" href="./manifest.json" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="./style.css?v=20261223f" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
+  <link rel="stylesheet" href="./style.css?v=20261223l" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -149,9 +150,14 @@
     <header class="app-header">
       <div class="header-left">
         <span class="header-brand">Pub Golf</span>
-        <button type="button" id="btn-room-info" class="chip chip-room" title="Raum-Code &amp; Backup-Link">
+        <button type="button" id="btn-room-info" class="chip chip-room" title="Raumcode teilen" aria-label="Raumcode teilen">
           <span class="sync-dot" id="sync-dot"></span>
           <span id="header-room-code">------</span>
+          <svg class="chip-room-share" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
+            <polyline points="16 6 12 2 8 6" />
+            <line x1="12" y1="2" x2="12" y2="15" />
+          </svg>
         </button>
       </div>
       <div class="header-right">
@@ -251,8 +257,8 @@
   <div id="rule-draft-root" class="modal-root rule-draft-root hidden" aria-hidden="true"></div>
 
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="./config.js?v=20261223f"></script>
-  <script type="module" src="./app.js?v=20261223f"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
+  <script src="./config.js?v=20261223l"></script>
+  <script type="module" src="./app.js?v=20261223l"></script>
 </body>
 </html>

@@ -536,8 +536,13 @@ export function pickFifoOptions(room, count = 3) {
   const usedSet = new Set(Array.isArray(usedRaw) ? usedRaw : Object.values(usedRaw));
 
   const forbiddenIds = new Set([
-    ...activeFifo.map((r) => r.ruleId || r.id),
-    queuedRule?.ruleId || queuedRule?.id
+    ...activeFifo.filter((r) => {
+      const def = getFifoRule(r.ruleId || r.id);
+      return !def?.repeatable;
+    }).map((r) => r.ruleId || r.id),
+    ...(queuedRule && !getFifoRule(queuedRule.ruleId || queuedRule.id)?.repeatable
+      ? [queuedRule.ruleId || queuedRule.id]
+      : [])
   ].filter(Boolean));
 
   const eligibleAll = FIFO_RULES.filter(
@@ -813,7 +818,7 @@ export function updateWheelHandicapBuckets(player, historyId, { remove = false, 
   );
   if (existingBucket) return { player: nextPlayer, targetBucket: existingBucket, changed: false };
 
-  const available = (name) => (Number(nextPlayer[name].wheelHandicap) || 0) < 1;
+  const available = (name) => name === "pendingAfterNext" || (Number(nextPlayer[name].wheelHandicap) || 0) < 1;
   const targetBucket = preferredBucket &&
     ["pendingNextHole", "pendingAfterNext"].includes(preferredBucket) &&
     available(preferredBucket)
@@ -883,6 +888,53 @@ export function getInitials(name) {
   return clean.slice(0, 2).toUpperCase();
 }
 
+export function buildPlayerShortCodes(players) {
+  const list = Array.isArray(players)
+    ? players.map((p, idx) => ({ id: p?.id ?? String(idx), ...(p || {}) }))
+    : Object.entries(players || {}).map(([id, p]) => ({ id, ...(p || {}) }));
+
+  const sorted = list
+    .filter((p) => p && p.id)
+    .sort((a, b) => {
+      const ta = Number(a.joinedAt) || 0;
+      const tb = Number(b.joinedAt) || 0;
+      if (ta !== tb) return ta - tb;
+      return String(a.id).localeCompare(String(b.id));
+    });
+
+  const used = new Set();
+  const map = {};
+
+  for (const p of sorted) {
+    const baseRaw = getInitials(p.name).toUpperCase().replace(/[^A-ZÄÖÜ0-9]/g, "");
+    const letters = String(p.name || "").toUpperCase().replace(/[^A-ZÄÖÜ0-9]/g, "");
+    const first = letters[0] || baseRaw[0] || "P";
+    const base = (baseRaw.length >= 2 ? baseRaw.slice(0, 2) : (first + (letters[1] || "P"))).toUpperCase();
+
+    let chosen = null;
+    if (!used.has(base)) {
+      chosen = base;
+    } else {
+      for (let i = 1; i < letters.length; i += 1) {
+        const cand = `${first}${letters[i]}`;
+        if (!used.has(cand)) {
+          chosen = cand;
+          break;
+        }
+      }
+      if (!chosen) {
+        let num = 2;
+        while (used.has(`${first}${num}`)) num += 1;
+        chosen = `${first}${num}`;
+      }
+    }
+    used.add(chosen);
+    map[p.id] = chosen;
+  }
+
+  return map;
+}
+
 export function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -939,6 +991,15 @@ export function countPlayerRuleViolationsAtHole(room, playerId, ruleKey, holeId)
   return count;
 }
 
+export function calcEffectiveScorePreload(score, historyMap = {}) {
+  const ids = Array.isArray(score?.wheelHandicapHistoryIds) ? score.wheelHandicapHistoryIds : [];
+  const inactiveCount = ids.filter((id) => {
+    const entry = historyMap instanceof Map ? historyMap.get(id) : historyMap?.[id];
+    return !entry || entry.undone;
+  }).length;
+  return Math.max(0, (Number(score?.preloadApplied) || 0) - inactiveCount);
+}
+
 export function computePlayerScoreBreakdown(room, playerId) {
   const holes = getSortedHoles(room);
   const player = room?.players?.[playerId] || {};
@@ -988,30 +1049,26 @@ export function computePlayerScoreBreakdown(room, playerId) {
       detail = formatScore(points);
     } else if (entry.effectiveScore != null) {
       points = Number(entry.effectiveScore) || 0;
+      const forfeitedIds = Array.isArray(entry.forfeitedHandicapIds) ? entry.forfeitedHandicapIds : [];
+      const discardedHandicaps = forfeitedIds.filter((id) =>
+        historyById.has(id) && !historyById.get(id).undone
+      ).length;
+      const discardedSuffix = discardedHandicaps > 0 ? ` · +${discardedHandicaps} Hcp verfallen` : "";
       if (entry.deliberateSpill) {
         preloadApplied = 0;
-        detail = `Absichtlich umgeworfen (${formatScore(points)})`;
+        detail = `Absichtlich umgeworfen (${formatScore(points)})${discardedSuffix}`;
       } else if (entry.fullSpill) {
         preloadApplied = 0;
-        detail = `Volles Glas verschüttet (${formatScore(points)})`;
+        detail = `Volles Glas verschüttet (${formatScore(points)})${discardedSuffix}`;
       } else if (entry.kulanzSkip) {
         preloadApplied = 0;
-        detail = `Kulanz-Skip (${formatScore(points)})`;
+        detail = `Kulanz-Skip (${formatScore(points)})${discardedSuffix}`;
       } else if (entry.skipped) {
         preloadApplied = 0;
-        detail = `Skip (${formatScore(points)})`;
+        detail = `Skip (${formatScore(points)})${discardedSuffix}`;
       } else {
-        const historyIds = entry.wheelHandicapHistoryIds || [];
-        const undoneAppliedHandicaps = historyIds
-          .filter((id) => !historyById.has(id) || historyById.get(id).undone).length;
-        const discardedHandicaps = historyIds.filter((id) =>
-          historyById.has(id) &&
-          !historyById.get(id).undone &&
-          !appliedHandicapIds.has(id) &&
-          !pendingHandicapIds.has(id)
-        ).length;
-        if (undoneAppliedHandicaps > 0) {
-          preloadApplied = Math.max(0, preloadApplied - undoneAppliedHandicaps);
+        preloadApplied = calcEffectiveScorePreload(entry, historyById);
+        if (preloadApplied !== (Number(entry.preloadApplied) || 0)) {
           points = calcHoleDrinkScore({
             actualSips: entry.actualSips,
             preloadApplied,

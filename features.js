@@ -19,8 +19,10 @@ import {
   countPlayerRuleViolationsAtHole,
   isRuleEnabled,
   getFifoRuleDisplayTitle,
+  getInitials,
+  buildPlayerShortCodes,
   escapeHtml
-} from "./data.js?v=20261223f";
+} from "./data.js?v=20261223l";
 
 let activeConfirmResolve = null;
 
@@ -82,13 +84,6 @@ export function confirmAction({
   });
 }
 
-function getPlayerInitials(name = "") {
-  const parts = String(name).trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return "?";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-}
-
 function getRoomPlayersArray(room) {
   const raw = room?.players || {};
   return Object.entries(raw).map(([id, player]) => ({ id, ...(player || {}) }));
@@ -126,7 +121,7 @@ export function openPlayerPickerModal({
         ${candidates.map((player) => `
           <button type="button" class="player-pick-btn" data-pick-player-id="${escapeHtml(String(player.id))}">
             <span style="display:flex;align-items:center;gap:10px;">
-              <span class="player-pick-avatar">${escapeHtml(getPlayerInitials(player.name))}</span>
+              <span class="player-pick-avatar">${escapeHtml(getInitials(player.name))}</span>
               <span><strong>${escapeHtml(player.name)}</strong></span>
             </span>
             <span class="text-xs dim" data-pick-indicator>Auswählen</span>
@@ -370,8 +365,12 @@ export function openReportViolationModal({
       return;
     }
 
-    const savePromise = runSafeAction(submitBtn, async () => {
-      const saved = sel.yellowActive
+    if (state.online === false) {
+      showToast?.("Keine Verbindung – Verstoß konnte nicht gesendet werden.", "error");
+      return;
+    }
+    const saved = await runSafeAction(submitBtn, async () => {
+      return sel.yellowActive
         ? await bookCourtHistoryEntry({
             playerId: sel.target.id,
             playerName: sel.target.name,
@@ -391,13 +390,9 @@ export function openReportViolationModal({
             ruleKey: sel.effectiveRuleKey,
             holeId: submitHoleId
           });
-      return saved;
     }, "Verstoß konnte nicht gespeichert werden. Bitte erneut versuchen.",
     (error) => showToast?.(error?.message || "Verstoß konnte nicht gespeichert werden.", "error"));
-    if (state.online === false) {
-      closeModal();
-      void savePromise;
-    } else if (await savePromise) closeModal();
+    if (saved) closeModal();
   });
 }
 
@@ -513,7 +508,9 @@ export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, 
         cls += " is-active";
         activeAssigned = true;
       }
-      return `<div class="${cls}">${escapeHtml(s.label)}</div>`;
+      return s.key === "cards" && cardsEnabled
+        ? `<button type="button" class="${cls} step-pill-btn" data-action="cards-stage3-hint" title="Wird in Etappe 3 ergänzt">${escapeHtml(s.label)}</button>`
+        : `<div class="${cls}">${escapeHtml(s.label)}</div>`;
     })
     .join("");
 
@@ -525,6 +522,7 @@ export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, 
 ========================================================= */
 export function computePlayerMapPositions(room, holes = []) {
   const playersMap = room?.players || {};
+  const shortCodes = buildPlayerShortCodes(playersMap);
   const activePlayers = Object.entries(playersMap)
     .filter(([, p]) => p && !p.removed && !p.paused)
     .map(([id, p]) => ({ id, ...p }));
@@ -552,7 +550,7 @@ export function computePlayerMapPositions(room, holes = []) {
     const baseInfo = {
       id: p.id,
       name: p.name || "Spieler",
-      initials: getPlayerInitials(p.name)
+      initials: shortCodes[p.id] || getInitials(p.name)
     };
 
     if (currentOpenHole) {
@@ -695,6 +693,9 @@ export function buildGolfFlagSvg(num, status = "upcoming", opts = {}) {
 
   return `
     <svg class="golf-flag-svg" width="${width}" height="${height}" viewBox="0 0 46 54" fill="none" aria-hidden="true">
+      ${opts.isViewed
+        ? `<ellipse cx="16" cy="46" rx="14.5" ry="5.5" fill="none" stroke="#f3dd92" stroke-width="1.3" stroke-dasharray="3 2.5" />`
+        : ""}
       ${status === "active"
         ? `<ellipse cx="16" cy="46" rx="12" ry="4.5" fill="${palette.ring}" stroke="${palette.flag}" stroke-width="1" />`
         : ""}
@@ -756,18 +757,21 @@ function renderSvgAvatarCluster(x, y, players, myPid, { align = "center", isTran
   return `<g class="course-avatar-group"><title>${escapeHtml(tooltip)}</title>${pillBg}${circles}${moreBadge}</g>`;
 }
 
-export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
+export function buildCourseSvg(holes, viewedHoleId, myPid, room = null, opts = {}) {
   if (!holes || holes.length === 0) {
     return `<div class="empty-state" style="padding:18px;">Lege Löcher an oder wechsle auf „Karte“, um Pins zu setzen.</div>`;
   }
+  const currentOpenHoleId = opts.currentOpenHoleId ?? (holes.find((h) => !h.evaluated)?.id || null);
+  const currentOpenIdx = currentOpenHoleId ? holes.findIndex((h) => h.id === currentOpenHoleId) : -1;
+  const canSelectFuture = opts.canSelectFuture !== false;
 
   const pos = computePlayerMapPositions(room, holes);
   const width = 600;
   const padX = 62;
   const count = holes.length;
-  const rowHeight = count > 6 ? 124 : 132;
+  const rowHeight = count > 6 ? 108 : 114;
   const rows = Math.ceil(count / 4);
-  const height = Math.max(175, rows * rowHeight + 46);
+  const height = Math.max(146, rows * rowHeight + 30);
 
   const points = holes.map((h, i) => {
     const row = Math.floor(i / 4);
@@ -778,7 +782,7 @@ export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
     const col = row % 2 === 0 ? colRaw : (colsInRow - 1 - colRaw);
     const x = colsInRow === 1 ? width / 2 : padX + col * stepX;
     const wave = row % 2 === 0 ? (colRaw % 2 === 0 ? -10 : 12) : (colRaw % 2 === 0 ? 12 : -10);
-    const y = 78 + row * rowHeight + wave;
+    const y = 64 + row * rowHeight + wave;
     return { x, y, hole: h };
   });
 
@@ -787,8 +791,9 @@ export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
   for (let i = 1; i < points.length; i += 1) {
     const prev = points[i - 1];
     const curr = points[i];
-    const cx = (prev.x + curr.x) / 2;
-    const cy = prev.y - 18;
+    const isRowWrap = Math.abs(prev.x - curr.x) < 1;
+    const cx = isRowWrap ? prev.x + (prev.x > width / 2 ? 36 : -36) : (prev.x + curr.x) / 2;
+    const cy = isRowWrap ? (prev.y + curr.y) / 2 : prev.y - 18;
     pathD += ` Q ${cx} ${cy}, ${curr.x} ${curr.y}`;
     // Exakter Mittelpunkt der quadratischen Bézierkurve B(0.5)
     midpoints.push({
@@ -798,21 +803,25 @@ export function buildCourseSvg(holes, expandedHoleId, myPid, room = null) {
   }
 
   const nodesSvg = points
-    .map(({ x, y, hole }) => {
-      const isSelected = hole.id === expandedHoleId;
+    .map(({ x, y, hole }, idx) => {
+      const isLive = hole.id === currentOpenHoleId;
+      const isViewed = hole.id === viewedHoleId;
+      const isFuture = currentOpenIdx !== -1 && idx > currentOpenIdx;
+      const isLockedForUser = !canSelectFuture && isFuture;
       const hasPin = Number.isFinite(hole.lat) && Number.isFinite(hole.lng);
       const safeName = String(hole.name || "Loch");
       const shortName = safeName.length > 13 ? `${safeName.slice(0, 12)}…` : safeName;
       const categoryLabel = hole.category || getDrinkMeta(hole.drinkCategory).label;
-      const status = hole.evaluated ? "done" : isSelected ? "active" : "upcoming";
+      const status = hole.evaluated ? "done" : isLive ? "active" : "upcoming";
       const flag = buildGolfFlagSvg(hole.order ?? hole.number ?? "", status, {
-        isCurrentPlayer: Boolean(hole.checkIns?.[myPid])
+        isCurrentPlayer: Boolean(hole.checkIns?.[myPid]),
+        isViewed
       });
       const atHole = pos.holeClusters.get(hole.id)?.players || [];
       const avatars = renderSvgAvatarCluster(x, y - 36, atHole, myPid, { align: "center" });
 
       return `
-        <g class="course-node" data-action="select-map-hole" data-hole-id="${escapeHtml(String(hole.id))}">
+        <g class="course-node${isViewed ? " is-viewed" : ""}${isLockedForUser ? " is-locked-future" : ""}" ${isLockedForUser ? `aria-disabled="true"` : `data-action="select-map-hole" data-hole-id="${escapeHtml(String(hole.id))}"`}>
           <g transform="translate(${x - 23} ${y - 27})">${flag}</g>
           ${hasPin ? `<circle cx="${x + 14}" cy="${y - 14}" r="4.5" fill="#48a9ff" stroke="#08110c" stroke-width="1.5" />` : ""}
           ${avatars}
@@ -861,6 +870,7 @@ let invalidateSizeTimer = null;
 let leafletSessionGeneration = 0;
 const mapPlaceSearchCache = new Map();
 const inFlightMapPlaceSearches = new Map();
+const MAP_PLACE_CACHE_TTL_MS = 5 * 60 * 1000;
 let lastMapPlaceRequestAt = 0;
 
 export function getLastKnownLocation() {
@@ -916,10 +926,10 @@ export function resetLeafletSession() {
   attemptedAutoLocate = false;
 }
 
-function createGolfMapIcon(L, holeNumber, status, isCurrentPlayer = false) {
+function createGolfMapIcon(L, holeNumber, status, isCurrentPlayer = false, isViewed = false) {
   return L.divIcon({
     className: "golf-leaflet-flag",
-    html: buildGolfFlagSvg(holeNumber, status, { size: "map", isCurrentPlayer }),
+    html: buildGolfFlagSvg(holeNumber, status, { size: "map", isCurrentPlayer, isViewed }),
     iconSize: [36, 44],
     iconAnchor: [13, 37],
     popupAnchor: [4, -34]
@@ -949,7 +959,7 @@ export function isLeafletAvailable() {
   return typeof window !== "undefined" && typeof window.L !== "undefined";
 }
 
-export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = null, onHoleClick, onMapClick }) {
+export function ensureLeafletMap(slotEl, { holes, expandedHoleId, currentOpenHoleId = null, canSelectFuture = true, myPid, room = null, onHoleClick, onMapClick }) {
   if (!isLeafletAvailable() || !slotEl) return false;
   const L = window.L;
   currentPinHandler = onMapClick;
@@ -1000,30 +1010,44 @@ export function ensureLeafletMap(slotEl, { holes, expandedHoleId, myPid, room = 
   const coords = [];
   const desiredHoleMarkers = new Set();
 
-  holes.forEach((h) => {
+  const liveHoleId = currentOpenHoleId ?? (holes.find((h) => !h.evaluated)?.id || null);
+  const liveHoleIdx = liveHoleId ? holes.findIndex((h) => h.id === liveHoleId) : -1;
+
+  holes.forEach((h, idx) => {
     if (!Number.isFinite(h.lat) || !Number.isFinite(h.lng)) return;
     desiredHoleMarkers.add(h.id);
     coords.push([h.lat, h.lng]);
-    const status = h.evaluated ? "done" : h.id === expandedHoleId ? "active" : "upcoming";
+    const isFuture = liveHoleIdx !== -1 && idx > liveHoleIdx;
+    const isLockedForUser = !canSelectFuture && isFuture;
+    const status = h.evaluated ? "done" : h.id === liveHoleId ? "active" : "upcoming";
     const icon = createGolfMapIcon(
       L,
       h.order ?? h.number ?? "",
       status,
-      Boolean(myPid && h.checkIns?.[myPid])
+      Boolean(myPid && h.checkIns?.[myPid]),
+      h.id === expandedHoleId
     );
     let record = holeMarkers.get(h.id);
-    const tooltip = `Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}`;
-    const iconSignature = `${icon.options.html}|${icon.options.iconSize.join(",")}`;
+    const tooltip = isLockedForUser
+      ? `Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)} (noch nicht live)`
+      : `Loch ${escapeHtml(String(h.order))}: ${escapeHtml(h.name)}`;
+    const iconSignature = `${icon.options.html}|${icon.options.iconSize.join(",")}|${isLockedForUser}`;
     if (!record) {
-      const marker = L.marker([h.lat, h.lng], { icon }).addTo(markersLayer);
+      const marker = L.marker([h.lat, h.lng], { icon, interactive: !isLockedForUser, opacity: isLockedForUser ? 0.48 : 1 }).addTo(markersLayer);
       marker.bindTooltip(tooltip, { direction: "top", offset: [0, -14] });
       marker.on("click", () => {
-        if (typeof onHoleClick === "function") onHoleClick(h.id);
+        if (!isLockedForUser && typeof onHoleClick === "function") onHoleClick(h.id);
       });
-      holeMarkers.set(h.id, { marker, iconSignature, tooltip });
+      holeMarkers.set(h.id, { marker, iconSignature, tooltip, isLockedForUser });
     } else {
       const marker = record.marker;
       marker.setLatLng([h.lat, h.lng]);
+      marker.setOpacity(isLockedForUser ? 0.48 : 1);
+      if (record.isLockedForUser !== isLockedForUser) {
+        marker.options.interactive = !isLockedForUser;
+        if (marker._icon) marker._icon.style.pointerEvents = isLockedForUser ? "none" : "";
+        record.isLockedForUser = isLockedForUser;
+      }
       if (record.iconSignature !== iconSignature) {
         marker.setIcon(icon);
         record.iconSignature = iconSignature;
@@ -1261,19 +1285,72 @@ export function locateUserOnMap(onResult, onError) {
   );
 }
 
-export async function searchMapPlaces(query) {
+function getSearchReferenceArea(holes = []) {
+  if (leafletMap) {
+    const b = leafletMap.getBounds();
+    const c = leafletMap.getCenter();
+    if (b && c) {
+      return {
+        viewbox: `${b.getWest().toFixed(4)},${b.getNorth().toFixed(4)},${b.getEast().toFixed(4)},${b.getSouth().toFixed(4)}`,
+        center: { lat: c.lat, lng: c.lng },
+        cacheKeyPart: `${c.lat.toFixed(2)},${c.lng.toFixed(2)}`
+      };
+    }
+  }
+  const pinned = (Array.isArray(holes) ? holes : []).filter((h) => Number.isFinite(h?.lat) && Number.isFinite(h?.lng));
+  if (pinned.length > 0) {
+    const lats = pinned.map((h) => h.lat);
+    const lngs = pinned.map((h) => h.lng);
+    const cLat = (Math.min(...lats) + Math.max(...lats)) / 2;
+    const cLng = (Math.min(...lngs) + Math.max(...lngs)) / 2;
+    const west = (Math.min(...lngs) - 0.18).toFixed(4);
+    const east = (Math.max(...lngs) + 0.18).toFixed(4);
+    const south = (Math.min(...lats) - 0.14).toFixed(4);
+    const north = (Math.max(...lats) + 0.14).toFixed(4);
+    return {
+      viewbox: `${west},${north},${east},${south}`,
+      center: { lat: cLat, lng: cLng },
+      cacheKeyPart: `${cLat.toFixed(2)},${cLng.toFixed(2)}`
+    };
+  }
+  const lastLoc = getLastKnownLocation();
+  if (lastLoc) {
+    return {
+      viewbox: `${(lastLoc.lng - 0.25).toFixed(4)},${(lastLoc.lat + 0.18).toFixed(4)},${(lastLoc.lng + 0.25).toFixed(4)},${(lastLoc.lat - 0.18).toFixed(4)}`,
+      center: { lat: lastLoc.lat, lng: lastLoc.lng },
+      cacheKeyPart: `${lastLoc.lat.toFixed(2)},${lastLoc.lng.toFixed(2)}`
+    };
+  }
+  return {
+    viewbox: "10.3500,46.7800,10.9500,46.5500",
+    center: { lat: 46.66, lng: 10.65 },
+    cacheKeyPart: "46.66,10.65"
+  };
+}
+
+function approxDistanceSq(lat1, lng1, lat2, lng2) {
+  const dLat = lat1 - lat2;
+  const dLng = (lng1 - lng2) * Math.cos((lat1 * Math.PI) / 180);
+  return dLat * dLat + dLng * dLng;
+}
+
+export async function searchMapPlaces(query, opts = {}) {
   const clean = String(query || "").trim();
   if (clean.length < 2) return [];
-  const key = clean.toLocaleLowerCase("de");
+  const countryCodes = "it,at";
+  const refArea = getSearchReferenceArea(opts?.holes);
+  const key = `${clean.toLocaleLowerCase("de")}|${countryCodes}|${refArea.cacheKeyPart}`;
   const cached = mapPlaceSearchCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.results;
   if (inFlightMapPlaceSearches.has(key)) return inFlightMapPlaceSearches.get(key);
 
   const searchPromise = (async () => {
-    const waitMs = Math.max(0, 1200 - (Date.now() - lastMapPlaceRequestAt));
-    if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
-    lastMapPlaceRequestAt = Date.now();
-    const url = `https://nominatim.openstreetmap.org/search?format=json&limit=5&accept-language=de&q=${encodeURIComponent(clean)}`;
+    const now = Date.now();
+    const scheduledAt = Math.max(now, lastMapPlaceRequestAt + 1200);
+    lastMapPlaceRequestAt = scheduledAt;
+    const waitMs = scheduledAt - now;
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=12&bounded=0&countrycodes=${countryCodes}&accept-language=de,it&viewbox=${encodeURIComponent(refArea.viewbox)}&q=${encodeURIComponent(clean)}`;
     const res = await fetch(url, { headers: { Accept: "application/json" } });
     if (!res.ok) throw new Error("Ortssuche fehlgeschlagen");
     const data = await res.json();
@@ -1281,8 +1358,13 @@ export async function searchMapPlaces(query) {
       label: String(item.display_name || clean).split(",").slice(0, 3).join(","),
       lat: Number(item.lat),
       lng: Number(item.lon)
-    })).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng));
-    mapPlaceSearchCache.set(key, { results, expiresAt: Date.now() + 1200 });
+    }))
+      .filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng))
+      .sort((a, b) =>
+        approxDistanceSq(a.lat, a.lng, refArea.center.lat, refArea.center.lng) -
+        approxDistanceSq(b.lat, b.lng, refArea.center.lat, refArea.center.lng)
+      );
+    mapPlaceSearchCache.set(key, { results, expiresAt: Date.now() + MAP_PLACE_CACHE_TTL_MS });
     if (mapPlaceSearchCache.size > 20) {
       mapPlaceSearchCache.delete(mapPlaceSearchCache.keys().next().value);
     }
@@ -1309,7 +1391,7 @@ export function pickNextFifoRule(activeRules = [], maxSlots = 2, settings = null
   ].filter(Boolean));
 
   const candidates = FIFO_RULES.filter(
-    (r) => isRuleEnabled(settings, r.id) && !currentIds.has(r.id)
+    (r) => isRuleEnabled(settings, r.id) && !r.isCustom && !r.needsInput && (r.repeatable || !currentIds.has(r.id))
   );
   const chosen = cryptoPick(candidates);
   if (!chosen) return { error: "Keine aktiven Zusatzregeln im Pool verfügbar." };
@@ -1323,7 +1405,7 @@ export function canAddManualFifoRule(ruleId, activeRules = [], maxSlots = 2, set
   if (!isRuleEnabled(settings, ruleId)) return { ok: false, reason: "Diese Regel ist aktuell im Pool deaktiviert." };
 
   const current = Array.isArray(activeRules) ? activeRules : Object.values(activeRules || {});
-  if (current.some((r) => r?.ruleId === ruleId) || queuedRule?.ruleId === ruleId) {
+  if (!def.repeatable && (current.some((r) => r?.ruleId === ruleId) || queuedRule?.ruleId === ruleId)) {
     return { ok: false, reason: "Diese Regel ist bereits aktiv oder wartet." };
   }
   return { ok: true, rule: def };

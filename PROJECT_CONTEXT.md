@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 + Batch A/B/C (`?v=20261223f`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
+> Stand: Etappe 2 + Batch A/B/C + Hardening + Mobile-UI (`?v=20261223l`). **Etappe 3 (Kartendeck & Lexikon) ist bewusst noch nicht umgesetzt.**
 
 ## 1. Projektüberblick & Tech-Stack
 
@@ -74,13 +74,14 @@
    - Eingerechnetes Handicap wird direkt in der jeweiligen Loch-Zelle mit `⛳` markiert; Details & Vorgemerkte stehen im Einzel-Breakdown-Modal.
 7. **Admin-Features & UI-Upgrades:**
    - Header-Fix-Button für Admin-Fix-Strafen; Golf-Flaggen-SVGs (Course-SVG + Leaflet-Pins), Leaflet-Ortssuche und gespeicherter Standort.
-   - Sticky-Mini-Feed nur im Route-Tab, Filter-Modal, Live-Spieler-Positionen auf Course- und Leaflet-Karte sowie einheitliche `confirmAction`-Pop-ups für kritische Aktionen.
-   - PIN-Haupt-Host kann `isAdmin` für andere Spieler vergeben/entziehen; Co-Admins erhalten Host-Funktionen, aber keine PIN-Verwaltung. Gerätewechsel bestehender Spieler läuft über eine Admin-Freigabe und `activeDeviceToken` meldet das vorherige Gerät ab.
+   - Sticky-Mini-Feed (2 Zeilen) im Route-Tab, Filter-Modal, Live-Spieler-Positionen auf Course- und Leaflet-Karte, Nominatim-Ortssuche (`countrycodes=it,at`, `viewbox` + Distanz-Sortierung), kollisionsfreie 2-Zeichen-Spielerkürzel (`buildPlayerShortCodes()`), kompaktes Top-3-Kreis-Ranking neben `Golfplatz | Karte` inkl. Live-Ranking-Pop-up, Share-Icon am Raumcode im Header, persistentes `Ausblenden` (`pg_dismissed_court_<roomCode>`), Admin-`Nochmal drehen` bei abgeschlossenem Urteil, Begrenzung von `Live-Feed` (6) & `Gerichts-Historie` (5) im Regeln-Tab inkl. scrollbarer Modals, überarbeiteter FIFO-Regel-Pool (Toggle-Switch, `Im Spiel`/`Wartet`, `+ Ins Spiel`, `Optionen…`), `← / →`-Loch-Pager mit SVG-/Leaflet-Kopplung & 3-Zustands-Guard (Pre-Check-in-Sperre, vergangene Löcher schreibgeschützt mit Admin-Freischaltung, zukünftige Löcher für Spieler gesperrt), einklappbare Admin-Spielerliste, Dresscode-Checkliste (`openDresscodeChecklistModal`) sowie einheitliche `confirmAction`-Pop-ups.
+   - PIN-Haupt-Host kann `isAdmin` für andere Spieler vergeben/entziehen; Co-Admins erhalten Host-Funktionen, aber keine PIN-Verwaltung. Host-PIN im laufenden Spiel übernehmen: Im Raum-Info-Modal (`openRoomInfoModal`) können normale Spieler und Co-Admins ohne Host-PIN (`!state.isPinHost`) per 4-stelliger `meta.adminPin` sofort Host-/Admin-Rechte auf ihrem eigenen Profil aktivieren (ohne Raum-Verlassen, ohne Überschreiben von `meta.hostPlayerId`). Gerätewechsel bestehender Spieler läuft über eine Admin-Freigabe und `activeDeviceToken` meldet das vorherige Gerät ab.
    - Admin-Undo/Redo inkl. Gelbe-Karte-Neuberechnung, Spieler-Switch mit `Host`-Tag im Feed, „Entfernte Spieler“ mit Wiederherstellen und Bereinigungs-Modal sowie automatische Kronen-Reconciliation bei Scoreänderung oder -löschung.
 
 ## 5. Offen / Nächster Schritt
 
 - **Etappe 3 (noch nicht begonnen):** Vollständiges Kartendeck (`cardsEnabled`, Starter-Pool, Pools 1–3, 3→2-Überlauf, Konter-Pop-ups, Zeitbombe, Caddy-Tausch & `ⓘ`-Lexikon). Aktuell sind die Setup-Schalter vorhanden und `view-cards` zeigt den Platzhalter.
+- **Sicherheit (bewusst ausgeklammert für spätere öffentliche Nutzung):** Umbau auf Firebase Auth & rollenbasierte Security Rules sowie Absicherung der Raum-Token-/PIN-Sichtbarkeit (`meta.adminPin`, `backupToken`, `activeDeviceToken`).
 
 ## 6. Bekannte technische Hinweise
 
