@@ -1,6 +1,6 @@
 /* =========================================================
    PUB GOLF — Runden-Ende, Live-Stechen & Siegerehrung
-   Eigenständiges Finale-Modul (?v=20261231g)
+   Eigenständiges Finale-Modul (?v=20261231m)
    Ausschließlich crypto.getRandomValues (kein Math.random)
 ========================================================= */
 import {
@@ -12,7 +12,15 @@ import {
   escapeHtml,
   cryptoRandInt,
   toArray
-} from "./data.js?v=20261231h";
+} from "./data.js?v=20261231m";
+
+const FINALE_SVGS = {
+  trophy: `<svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>`,
+  loch_koenig: `<svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 7 4 11h12l4-11-5 4-5-7-5 7-5-4Z"/><path d="M6 21h12"/></svg>`,
+  engel: `<svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>`,
+  stammgast: `<svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z"/><path d="M7 21h10"/><path d="M12 3v18"/><path d="M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2"/></svg>`,
+  karten_terrorist: `<svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`
+};
 
 export const STECHEN_DUEL_TYPES = [
   { id: "ex_duell", label: "🍺 Ex-Duell" },
@@ -156,7 +164,7 @@ export function computeFinaleData(room) {
         : "Kein Engel heute",
       detailText: angelWinners.length > 0
         ? "0 Gerichtsurteile"
-        : "Alle waren vor Gericht!"
+        : (active.length === 0 ? "Keine aktiven Spieler" : "Alle waren vor Gericht!")
     },
     {
       id: "stammgast",
@@ -186,12 +194,15 @@ export function computeFinaleData(room) {
     }
   ];
 
-  // Kompakte End-Stats
+  // Kompakte End-Stats (nur nicht-entfernte Spieler, konsistent zu Awards & Endstand)
   const evaluatedHoles = holes.filter((h) => h.evaluated).length;
   const totalSips = standings.reduce((sum, r) => sum + (Number(r.totalSips) || 0), 0);
   const totalHoleInOnes = standings.reduce((sum, r) => sum + (Number(r.holeInOnes) || 0), 0);
+  const visiblePlayerIds = new Set(standings.map((r) => r.id));
   const historyMap = room?.court?.history || room?.courtHistory || {};
-  const totalVerdicts = Object.values(historyMap).filter(isGenuineCourtEntry).length;
+  const totalVerdicts = Object.values(historyMap).filter(
+    (entry) => isGenuineCourtEntry(entry) && visiblePlayerIds.has(entry.accusedId || entry.playerId)
+  ).length;
 
   return {
     standings,
@@ -239,9 +250,11 @@ export function buildFinaleShareText(room, roomCode = "") {
     lines.push(`${aw.icon} ${aw.title}: ${aw.winnerText} (${aw.detailText})`);
   });
 
+  const sipWord = data.stats.totalSips === 1 ? "Schluck" : "Schlücke";
+  const verdictWord = data.stats.totalVerdicts === 1 ? "Urteil" : "Urteile";
   lines.push("");
   lines.push(
-    `📊 ${data.stats.evaluatedHoles}/${data.stats.totalHoles} Löcher · ${data.stats.totalSips} Schlücke · ${data.stats.totalHoleInOnes} Hole-in-One${data.stats.totalHoleInOnes === 1 ? "" : "s"} · ${data.stats.totalVerdicts} Urteile`
+    `📊 ${data.stats.evaluatedHoles}/${data.stats.totalHoles} Löcher · ${data.stats.totalSips} ${sipWord} · ${data.stats.totalHoleInOnes} Hole-in-One${data.stats.totalHoleInOnes === 1 ? "" : "s"} · ${data.stats.totalVerdicts} ${verdictWord}`
   );
   return lines.join("\n");
 }
@@ -269,15 +282,15 @@ export function buildConfettiHtml(count = 26) {
 function buildPodiumSlotHtml(player, place, hasStechenBadge) {
   if (!player) return "";
   const medals = { 1: "🥇", 2: "🥈", 3: "🥉" };
+  const metaParts = [];
+  if ((player.crowns || 0) > 0) metaParts.push(`👑 ${player.crowns}`);
+  if (hasStechenBadge) metaParts.push("⚡ Stechen");
   return `
     <div class="finale-podium-slot is-place-${place}">
       <div class="finale-podium-medal" aria-hidden="true">${medals[place] || place}</div>
       <div class="finale-podium-name">${escapeHtml(player.name)}</div>
       <div class="finale-podium-score">${escapeHtml(formatScore(player.totalScore))}</div>
-      <div class="finale-podium-meta">
-        ${(player.crowns || 0) > 0 ? `👑 ${player.crowns}` : ""}
-        ${hasStechenBadge ? ` · ⚡ Stechen` : ""}
-      </div>
+      <div class="finale-podium-meta">${metaParts.join(" · ")}</div>
       <div class="finale-podium-pillar">
         <span>${place}</span>
       </div>
@@ -439,7 +452,7 @@ export function buildFinaleOverlayHtml({
       ${data.awards.map((aw) => `
         <div class="finale-award-card ${aw.hasWinner ? "is-awarded" : "is-empty"}">
           <div class="finale-award-head">
-            <span class="finale-award-icon" aria-hidden="true">${aw.icon}</span>
+            <span class="finale-award-svg" aria-hidden="true">${FINALE_SVGS[aw.id] || aw.icon}</span>
             <span class="finale-award-title">${escapeHtml(aw.title)}</span>
           </div>
           <div class="finale-award-winner">${escapeHtml(aw.winnerText)}</div>
@@ -471,7 +484,7 @@ export function buildFinaleOverlayHtml({
   `;
 
   const rankingRowsHtml = data.active.map((r, idx) => {
-    const pos = idx + 1;
+    const pos = r.rank ?? (idx + 1);
     const medal = pos === 1 ? "🥇" : pos === 2 ? "🥈" : pos === 3 ? "🥉" : `${pos}.`;
     return `
       <div class="finale-rank-row ${pos === 1 ? "is-first" : ""}">
@@ -493,7 +506,7 @@ export function buildFinaleOverlayHtml({
       ${buildConfettiHtml(26)}
       <div class="modal-header">
         <div>
-          <h3 class="modal-title text-gold">🏆 Siegerehrung</h3>
+          <h3 class="modal-title text-gold finale-title-row">${FINALE_SVGS.trophy}<span>Siegerehrung</span></h3>
           <div class="text-xs dim">Pub Golf Finale${roomCode ? ` · ${escapeHtml(roomCode)}` : ""}</div>
         </div>
         <button type="button" class="icon-btn" data-action="close-finale" aria-label="Schließen">✕</button>
@@ -510,7 +523,7 @@ export function buildFinaleOverlayHtml({
         ${pausedNoteHtml}
       </div>
       <div class="modal-footer finale-footer">
-        <button type="button" class="btn btn-gold flex-1" data-action="share-finale">📤 Ergebnis teilen / kopieren</button>
+        <button type="button" class="btn btn-gold flex-1" data-action="share-finale">📤 Teilen / Kopieren</button>
         <button type="button" class="btn btn-secondary" data-action="close-finale">Schließen</button>
       </div>
     </div>

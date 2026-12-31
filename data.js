@@ -536,7 +536,7 @@ function serializeRuleOption(rule) {
  *   außer es gibt ohne sie insgesamt weniger als `count` Optionen
  * - repeatable-Regeln werden nicht durch usedRuleIds blockiert
  */
-export function pickFifoOptions(room, count = 3) {
+export function pickFifoOptions(room, count = 3, { excludeCustom = false, excludeSpecial = false } = {}) {
   const targetCount = Math.max(1, Number(count) || 3);
   const settings = room?.settings || {};
   const activeRaw = room?.fifo?.active || [];
@@ -556,7 +556,11 @@ export function pickFifoOptions(room, count = 3) {
   ].filter(Boolean));
 
   const eligibleAll = FIFO_RULES.filter(
-    (r) => isRuleEnabled(settings, r.id) && !forbiddenIds.has(r.id)
+    (r) =>
+      isRuleEnabled(settings, r.id) &&
+      !forbiddenIds.has(r.id) &&
+      (!excludeCustom || (!r.isCustom && !r.needsInput)) &&
+      (!excludeSpecial || !r.special)
   );
   if (eligibleAll.length === 0) {
     return { options: [], didResetUsedIds: false };
@@ -841,6 +845,13 @@ export function isNextHoleLastHole(room) {
   return openHoles.length <= 2;
 }
 
+export function isTargetBucketLastHole(room, bucketKey = "pendingNextHole") {
+  const openHoles = getSortedHoles(room).filter((h) => h && !h.evaluated);
+  if (bucketKey === "activeThisHole") return openHoles.length === 1;
+  if (bucketKey === "pendingAfterNext") return openHoles.length === 3;
+  return openHoles.length === 2;
+}
+
 export function updateWheelHandicapBuckets(
   player,
   historyId,
@@ -1075,13 +1086,16 @@ export function calcEffectiveScorePreload(score, historyMap = {}) {
     const entry = historyMap instanceof Map ? historyMap.get(id) : historyMap?.[id];
     return !entry || entry.undone;
   }).length;
-  return Math.max(0, (Number(score?.preloadApplied) || 0) - inactiveCount);
+  const basePreload = Number(score?.originalPreload ?? score?.preloadApplied) || 0;
+  return Math.max(0, basePreload - inactiveCount);
 }
 
 export function isGenuineCourtEntry(entry) {
   if (!entry || entry.undone) return false;
   const rt = String(entry.resolutionType || entry.kind || "");
-  if (["card_attack", "card_bet", "bomb"].includes(rt)) return false;
+  if (["card_attack", "card_bet", "bomb", "free"].includes(rt)) return false;
+  const sliceId = String(entry.sliceId || "");
+  if (sliceId === "freispruch" || sliceId === "d_free") return false;
   return true;
 }
 
@@ -1165,7 +1179,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
             actualSips: entry.actualSips,
             preloadApplied,
             par: hole.par,
-            deckel: hole.deckel,
+            deckel: hole.deckel ?? hole.cap,
             drinkCategory: hole.drinkCategory,
             hasGegenwind: Boolean(entry.hasGegenwind),
             schluckRabatt: Boolean(entry.schluckRabatt),
@@ -1846,7 +1860,7 @@ export const CARDS = [
     tier: "p3_comeback",
     instant: false,
     short: "Wähle 2 faire Drink-Optionen fürs Ziel (nächstes Loch).",
-    detail: "Du gibst einem Spieler vor/gleichauf für sein nächstes Loch 2 faire Getränke-Optionen derselben Preisklasse vor (respektiert Alkoholfrei & No-Gos).",
+    detail: "Du gibst einem Spieler vor/gleichauf für sein nächstes Loch 2 faire Getränke-Optionen derselben Preisklasse vor (respektiert Alkoholfrei & No-Gos). Nicht konterbar (gilt fürs nächste Loch).",
     timing: "next_hole",
     requiresTarget: true,
     targetRule: "ahead_or_tied",
@@ -1862,7 +1876,7 @@ export const CARDS = [
     tier: "p3_comeback",
     instant: false,
     short: "Ziel startet nächstes Loch mit +1 Vorbelastung.",
-    detail: "Belegt ein Ziel vor/gleichauf fürs nächste Loch mit +1 Vorbelastungs-Schluck (erschwert Hole-in-One & Krone). Gesperrt, wenn das Ziel dort bereits ein Handicap +1 hat.",
+    detail: "Belegt ein Ziel vor/gleichauf fürs nächste Loch mit +1 Vorbelastungs-Schluck (erschwert Hole-in-One & Krone). Gesperrt, wenn das Ziel dort bereits ein Handicap +1 hat. Nicht konterbar (gilt fürs nächste Loch).",
     timing: "next_hole",
     requiresTarget: true,
     targetRule: "ahead_or_tied_no_hcp",
@@ -1878,7 +1892,7 @@ export const CARDS = [
     tier: "p3_comeback",
     instant: false,
     short: "Ziel darf nächstes Loch keine aktive Karte spielen.",
-    detail: "Sperrt einem Spieler vor/gleichauf am nächsten Loch das Ausspielen aktiver Handkarten. Reaktive Konterkarten (Mulligan / Spiegel) bleiben erlaubt.",
+    detail: "Sperrt einem Spieler vor/gleichauf am nächsten Loch das Ausspielen aktiver Handkarten. Reaktive Konterkarten (Mulligan / Spiegel) bleiben erlaubt. Nicht konterbar (gilt fürs nächste Loch).",
     timing: "next_hole",
     requiresTarget: true,
     targetRule: "ahead_or_tied",
@@ -1894,7 +1908,7 @@ export const CARDS = [
     tier: "p3_comeback",
     instant: false,
     short: "Exklusive Extra-Regel fürs Ziel am nächsten Loch.",
-    detail: "Hängt einem Spieler vor/gleichauf für das nächste Loch eine zufällige Mini-Regel aus dem FIFO-Pool ganz exklusiv an.",
+    detail: "Hängt einem Spieler vor/gleichauf für das nächste Loch eine zufällige Mini-Regel aus dem FIFO-Pool ganz exklusiv an. Nicht konterbar (gilt fürs nächste Loch).",
     timing: "next_hole",
     requiresTarget: true,
     targetRule: "ahead_or_tied",
@@ -1959,7 +1973,7 @@ export const CARDS = [
     tier: "bomb",
     instant: false,
     short: "Geheim! Explodiert bei Loch-Auswertung (+1) — weiterreichen!",
-    detail: "Strikt geheim (nur für dich sichtbar). Zünder bei jeder Loch-Auswertung: 0 % → 25 % → 40 % → 50 % Cap (Alter bleibt beim Weiterreichen!). Max. 1× pro Loch weiterreichbar (kein Ping-Pong). Darf bei 3→2-Überlauf nicht abgeworfen werden.",
+    detail: "Strikt geheim (nur für dich sichtbar). Zünder ab der 1. Loch-Auswertung nach dem Ziehen: 25 % → 40 % → 50 % Cap (Alter bleibt beim Weiterreichen!). Max. 1× pro Loch weiterreichbar (kein Ping-Pong). Darf bei 3→2-Überlauf nicht abgeworfen werden.",
     timing: "bomb",
     requiresTarget: true,
     targetRule: "bomb_pass",
@@ -2034,6 +2048,7 @@ function cryptoPickWeighted(cards) {
 
 export function drawStarterCard(settings) {
   const cleanSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  if (!cleanSettings.cardsEnabled) return null;
   const starterPool = CARDS.filter((c) => c.starterAllowed && isCardPlayableInSettings(cleanSettings, c));
   const picked = cryptoPickWeighted(starterPool);
   return picked ? createCardInstance(picked.id) : null;
@@ -2043,17 +2058,19 @@ export function drawCardForPlayer(room, playerId, { isHoleWinner = false, holeOr
   const settings = { ...DEFAULT_SETTINGS, ...(room?.settings || {}) };
   if (!settings.cardsEnabled) return null;
 
-  // 1) Sonderkarte Zeitbombe (7 % Chance in Pool 1, 2 & 3, falls erlaubt & Cooldown abgelaufen)
+  // 1) Sonderkarte Zeitbombe (7 % Chance in Pool 1, 2 & 3, falls erlaubt, Cooldown abgelaufen & Spieler noch keine Bombe hält)
   const bombCooldown = Number(room?.cardsState?.bombCooldownHoles) || 0;
   const bombDef = getCardDef("zeitbombe");
+  const playerAlreadyHasBomb = toArray(room?.players?.[playerId]?.handCards).some((c) => c?.cardId === "zeitbombe");
   if (
     bombDef &&
+    !playerAlreadyHasBomb &&
     isCardPlayableInSettings(settings, bombDef) &&
     bombCooldown <= 0 &&
     countActiveBombsInRoom(room) < getBombLimitForRoom(room) &&
     cryptoRandInt(1, 100) <= 7
   ) {
-    return createCardInstance("zeitbombe", { age: 0 });
+    return createCardInstance("zeitbombe", { age: 1 });
   }
 
   const rows = (standings || computeStandings(room)).filter((r) => !r.paused && !r.removed);
@@ -2061,11 +2078,12 @@ export function drawCardForPlayer(room, playerId, { isHoleWinner = false, holeOr
   const myRow = myIdx >= 0 ? rows[myIdx] : null;
   const isOverallLeader = Boolean(myRow && myRow.rank === 1);
   const activeCount = rows.length;
-  const bottomSlots = activeCount >= 6 ? 2 : activeCount >= 4 ? 1 : (activeCount >= 2 ? 1 : 0);
+  const bottomSlots = activeCount >= 6 ? Math.max(2, Math.round(activeCount * 0.25)) : (activeCount >= 2 ? 1 : 0);
+  const cutoffRank = bottomSlots > 0 ? (rows[activeCount - bottomSlots]?.rank ?? null) : null;
   const isInBottom25 = Boolean(
-    myIdx >= 0 &&
-    bottomSlots > 0 &&
-    myIdx >= activeCount - bottomSlots &&
+    myRow &&
+    cutoffRank !== null &&
+    (myRow.rank ?? 0) >= cutoffRank &&
     !isOverallLeader
   );
 

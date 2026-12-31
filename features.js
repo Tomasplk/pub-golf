@@ -22,7 +22,7 @@ import {
   buildPlayerShortCodes,
   escapeHtml,
   toArray
-} from "./data.js?v=20261231h";
+} from "./data.js?v=20261231m";
 
 function syncConfirmBodyModalLock() {
   const isOpen = (id) => {
@@ -1583,7 +1583,7 @@ export function buildWheelSvg() {
     const d = `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 0 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`;
 
     return `
-      <g>
+      <g class="wheel-slice-g" data-slice-idx="${i}">
         <path d="${d}" fill="${s.color}" stroke="rgba(9,16,13,0.9)" stroke-width="1.8" />
         <g transform="rotate(${midClockDeg}, ${cx}, ${cy})">
           <text x="${cx}" y="${cy - 98}" text-anchor="middle" font-size="18">${s.emoji}</text>
@@ -1593,26 +1593,41 @@ export function buildWheelSvg() {
     `;
   }).join("");
 
+  const rimLightsHtml = Array.from({ length: 24 }, (_, i) => {
+    const rad = ((i * 15 - 90) * Math.PI) / 180;
+    const lx = cx + (outerR - 4.2) * Math.cos(rad);
+    const ly = cy + (outerR - 4.2) * Math.sin(rad);
+    const isMajor = i % 2 === 0;
+    return `<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="${isMajor ? "2.4" : "1.5"}" fill="${isMajor ? "#fff3c4" : "#d8b44e"}" opacity="${isMajor ? "0.95" : "0.65"}" />`;
+  }).join("");
+
   const pegsHtml = WHEEL_SLICES.map((_, i) => {
     const rad = ((i * step - 90) * Math.PI) / 180;
     const px = cx + (r + 1.5) * Math.cos(rad);
     const py = cy + (r + 1.5) * Math.sin(rad);
-    return `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.4" fill="#f3dd92" stroke="#161205" stroke-width="1.1" />`;
+    return `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.4" fill="#f6df96" stroke="#161205" stroke-width="1.1" />`;
   }).join("");
 
   return `
     <svg viewBox="0 0 ${size} ${size}" role="img" aria-label="12-Felder-Glücksrad">
       <defs>
+        <linearGradient id="pgWheelBrass" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#f6df96" />
+          <stop offset="48%" stop-color="#c99b32" />
+          <stop offset="100%" stop-color="#87631b" />
+        </linearGradient>
         <radialGradient id="pgWheelSheen" cx="50%" cy="42%" r="58%">
           <stop offset="0%" stop-color="rgba(255,255,255,0.16)" />
           <stop offset="72%" stop-color="rgba(255,255,255,0)" />
           <stop offset="100%" stop-color="rgba(0,0,0,0.34)" />
         </radialGradient>
       </defs>
-      <circle cx="${cx}" cy="${cy}" r="${outerR}" fill="#14221c" stroke="#d8b44e" stroke-width="3.5" />
+      <circle cx="${cx}" cy="${cy}" r="${outerR + 3}" fill="#0d1712" stroke="url(#pgWheelBrass)" stroke-width="4.2" />
+      <circle cx="${cx}" cy="${cy}" r="${outerR - 8}" fill="#14221c" stroke="rgba(246,223,150,0.35)" stroke-width="1.2" />
+      ${rimLightsHtml}
       ${slicesHtml}
       <circle cx="${cx}" cy="${cy}" r="${r}" fill="url(#pgWheelSheen)" pointer-events="none" />
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(243,221,146,0.45)" stroke-width="1.5" />
+      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(246,223,150,0.58)" stroke-width="1.6" />
       ${pegsHtml}
     </svg>
   `;

@@ -290,9 +290,25 @@ h1, h2, h3, h4, p { margin: 0; }
 
 .icon-btn svg { width: 18px; height: 18px; }
 #btn-drink-info,
+#btn-gathering-header {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+}
+
+.icon-btn-gather {
+  border-color: rgba(216, 180, 78, 0.42);
+  background: rgba(216, 180, 78, 0.1);
+  color: var(--gold-bright);
+}
+
+.icon-btn-gather:active {
+  background: rgba(216, 180, 78, 0.24);
+}
+
 .hole-drink-info {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   min-width: 36px;
   min-height: 36px;
   flex-shrink: 0;
@@ -1132,6 +1148,10 @@ h1, h2, h3, h4, p { margin: 0; }
   z-index: 185;
   align-items: center;
   padding: 14px;
+}
+
+.court-root .modal-body {
+  overflow-x: hidden;
 }
 
 .court-root .modal-sheet {
@@ -3269,7 +3289,7 @@ body.modal-open {
    UX / CLEAN-UI UPDATE TEIL 2 (?v=20261231b)
    ========================================================= */
 .gathering-root {
-  z-index: 160;
+  z-index: 191;
 }
 
 .gathering-hero {
@@ -4473,18 +4493,18 @@ body.modal-open {
   color: #f7a4a4;
 }
 
-/* 5) Blaue 2-Spalten-Zusatzregeln & inline Tisch-Events */
+/* 5) Bernstein / Kupfer-Amber 2-Spalten-Zusatzregeln & inline Tisch-Events */
 .hole-rules-panel.is-blue {
   padding: 6px 8px;
   gap: 5px;
   border-radius: var(--radius-md);
-  background: rgba(74, 163, 255, 0.075);
-  border: 1px solid rgba(74, 163, 255, 0.3);
+  background: rgba(217, 138, 43, 0.09);
+  border: 1px solid rgba(232, 158, 62, 0.36);
 }
 
 .hole-rules-panel.is-blue .hole-rules-panel-label {
   font-size: 9.5px;
-  color: #7ec4ff;
+  color: #f4b860;
   letter-spacing: 0.07em;
 }
 
@@ -4500,24 +4520,28 @@ body.modal-open {
   min-height: 29px;
   padding: 5px 8px;
   border-radius: var(--radius-sm);
-  background: rgba(12, 24, 34, 0.9);
-  border: 1px solid rgba(74, 163, 255, 0.36);
+  background: rgba(26, 20, 13, 0.92);
+  border: 1px solid rgba(232, 158, 62, 0.38);
   font-size: 11.5px;
   gap: 5px;
 }
 
+.hole-rules-panel.is-blue .hole-rule-chip:only-child {
+  grid-column: 1 / -1;
+}
+
 .hole-rules-panel.is-blue .hole-rule-chip:active {
-  border-color: #7ec4ff;
-  background: rgba(74, 163, 255, 0.18);
+  border-color: #f6c478;
+  background: rgba(232, 158, 62, 0.18);
 }
 
 .hole-rules-panel.is-blue .mini-rule-dot {
-  background: #60b5ff;
-  box-shadow: 0 0 0 2px rgba(96, 181, 255, 0.22);
+  background: #f0a846;
+  box-shadow: 0 0 0 2px rgba(240, 168, 70, 0.24);
 }
 
 .hole-rules-panel.is-blue .hole-rule-chip-arrow {
-  color: #7ec4ff;
+  color: #f4b860;
   font-size: 12px;
 }
 
@@ -4537,11 +4561,27 @@ body.modal-open {
   font-weight: 700;
 }
 
-.hole-table-event-text {
+.hole-table-event-text,
+.hole-table-event-trigger {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.hole-table-event-trigger {
+  flex: 1;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hole-table-event-trigger:active {
+  opacity: 0.78;
 }
 
 .hole-table-event-done {
@@ -4764,6 +4804,7 @@ body.modal-open {
   flex-direction: column;
   align-items: center;
   gap: 6px;
+  height: 100%;
 }
 
 .overflow-card-col .playing-card-poker {
@@ -4782,13 +4823,88 @@ body.modal-open {
 
 .overflow-card-actions {
   width: 100%;
+  margin-top: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
+/* Feste, identische Mindesthöhe der Mittelkarte im Loch-Tab (Route === Aktives Loch === Ausgewertet), ohne Button-Abschneiden */
+#view-hole {
+  --hole-stage-h: clamp(282px, 39dvh, 326px);
+}
+
+#view-hole .hole-card,
+#view-hole .hole-precheckin-card {
+  min-height: var(--hole-stage-h);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+#view-hole .hole-card > .stack {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 0;
+}
+
+#view-hole .hole-precheckin-card .course-svg-wrap,
+#view-hole .hole-precheckin-card .course-svg,
+#view-hole .hole-precheckin-card .leaflet-map-box,
+#view-hole .hole-precheckin-card #leaflet-slot-hole {
+  flex: 1 1 auto;
+  min-height: 98px;
+  height: clamp(104px, 16vh, 148px);
+}
+
+#view-hole .hole-precheckin-card .hole-precheckin-cta {
+  margin-top: auto;
+  flex-shrink: 0;
+}
+
+/* Hochwertiger Live-Warte-Indikator statt Sanduhr-Emoji */
+.waiting-players-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: var(--radius-md);
+  background: rgba(216, 180, 78, 0.08);
+  border: 1px solid rgba(216, 180, 78, 0.28);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.waiting-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--gold-bright);
+  box-shadow: 0 0 0 0 rgba(224, 184, 76, 0.55);
+  animation: waitingDotPulse 1.6s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes waitingDotPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(224, 184, 76, 0.55); opacity: 1; }
+  50% { box-shadow: 0 0 0 6px rgba(224, 184, 76, 0); opacity: 0.72; }
+}
+
+.waiting-players-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Kurze Smartphone-Displays (z. B. 360x740): noch kompakter, damit Loch-Tab nie scrollt */
 @media (max-height: 760px) {
+  #view-hole {
+    --hole-stage-h: clamp(256px, 38dvh, 286px);
+  }
   #view-hole.active {
     gap: 5px;
   }
@@ -4818,4 +4934,363 @@ body.modal-open {
   .playing-card-poker-center {
     font-size: 26px;
   }
+  #view-hole .mini-feed-card {
+    padding: 4px 8px;
+  }
+  #view-hole .hole-rules-panel.is-blue {
+    padding: 4px 6px;
+  }
+  #view-hole .hole-rules-panel.is-blue .hole-rule-chip {
+    min-height: 25px;
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+  #view-hole .hole-dresscode-pill {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  #view-hole .active-effects-strip {
+    gap: 4px;
+  }
+  #view-hole .active-effect-pill {
+    padding: 2px 7px;
+    font-size: 10.5px;
+  }
 }
+
+/* =========================================================
+   VISUAL UPGRADES (?v=20261231j):
+   Card Flip, Golf-Stepper-Farben, Casino-Glücksrad,
+   Verflucht-Schimmer & Top-UI SVGs
+   ========================================================= */
+.ui-svg-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.finished-banner-title,
+.finale-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.finale-award-svg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: rgba(216, 180, 78, 0.14);
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.finale-award-svg .ui-svg-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.finale-award-card.is-empty .finale-award-svg {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-muted);
+}
+
+/* 3D Card Deal & Flip Animation bei neu gezogener Handkarte */
+@keyframes cardDealFlip {
+  0% {
+    opacity: 0;
+    transform: perspective(600px) translateY(20px) rotateY(88deg) scale(0.86);
+  }
+  58% {
+    opacity: 1;
+    transform: perspective(600px) translateY(-4px) rotateY(-8deg) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(600px) translateY(0) rotateY(0deg) scale(1);
+  }
+}
+
+.playing-card-poker.is-just-drawn {
+  animation: cardDealFlip 540ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Golf-Scorecard Live-Farb-Feedback inline am Stepper (0 px Extra-Höhe) */
+.stepper-golf-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  vertical-align: baseline;
+}
+
+.stepper-golf-tag.is-golf-hio {
+  background: rgba(224, 184, 76, 0.22);
+  border: 1px solid rgba(224, 184, 76, 0.65);
+  color: var(--gold-bright);
+  box-shadow: 0 0 10px rgba(224, 184, 76, 0.25);
+}
+
+.stepper-golf-tag.is-golf-under {
+  background: rgba(52, 168, 116, 0.2);
+  border: 1px solid rgba(70, 196, 138, 0.5);
+  color: #8bf0c3;
+}
+
+.stepper-golf-tag.is-golf-par {
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: var(--text);
+}
+
+.stepper-golf-tag.is-golf-over {
+  background: rgba(232, 158, 62, 0.18);
+  border: 1px solid rgba(232, 158, 62, 0.45);
+  color: #f6c478;
+}
+
+.stepper-golf-tag.is-golf-max {
+  background: rgba(224, 90, 90, 0.2);
+  border: 1px solid rgba(224, 90, 90, 0.52);
+  color: #f7a4a4;
+}
+
+/* Casino-Glücksrad Gewinner-Glow beim Stopp */
+.wheel-rotator-live.is-landed .wheel-slice-g {
+  opacity: 0.68;
+  transition: opacity 240ms ease;
+}
+
+.wheel-rotator-live.is-landed .wheel-slice-g.is-winning-slice {
+  opacity: 1;
+  filter: drop-shadow(0 0 8px rgba(246, 223, 150, 0.85));
+}
+
+.wheel-rotator-live.is-landed .wheel-slice-g.is-winning-slice path {
+  stroke: #fff3c4;
+  stroke-width: 2.8;
+}
+
+/* Visuelle Verflucht-Optik an der Loch-Karte */
+.hole-card.is-cursed {
+  border-color: rgba(192, 120, 232, 0.56);
+  box-shadow: 0 0 0 1px rgba(192, 120, 232, 0.18), 0 8px 22px rgba(138, 62, 196, 0.18);
+}
+
+.hole-cursed-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(192, 120, 232, 0.52);
+  background: rgba(192, 120, 232, 0.16);
+  color: #e9c9fc;
+  font-size: 10.5px;
+  font-weight: 800;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* =========================================================
+   VERGRÖSSERTE SPIELKARTE IM DETAIL-MODAL (?v=20261231l)
+   ========================================================= */
+.playing-card-zoom-stage {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+@keyframes cardZoomPop {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.playing-card-poker-zoom {
+  position: relative;
+  width: min(100%, 288px);
+  min-height: 332px;
+  padding: 14px 16px;
+  border-radius: 20px;
+  border: 2px solid var(--border-strong);
+  background: linear-gradient(162deg, #1b2d24 0%, #0d1712 100%);
+  box-shadow:
+    0 18px 40px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 9px;
+  overflow: hidden;
+  animation: cardZoomPop 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.playing-card-poker-zoom::after {
+  content: "";
+  position: absolute;
+  inset: 7px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  pointer-events: none;
+}
+
+.playing-card-zoom-corner {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.playing-card-zoom-corner.is-bottom {
+  margin-top: auto;
+  padding-top: 6px;
+  opacity: 0.72;
+}
+
+.playing-card-zoom-sym {
+  font-size: 16px;
+  font-weight: 900;
+  line-height: 1;
+}
+
+.playing-card-zoom-tag {
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.playing-card-zoom-emblem {
+  position: relative;
+  z-index: 1;
+  width: 78px;
+  height: 78px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.11) 0%, rgba(0, 0, 0, 0.28) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.15);
+  display: grid;
+  place-items: center;
+  margin-top: 2px;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.playing-card-zoom-icon {
+  font-size: 42px;
+  line-height: 1;
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.45));
+}
+
+.playing-card-zoom-title {
+  position: relative;
+  z-index: 1;
+  font-size: 19px;
+  font-weight: 900;
+  line-height: 1.15;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.playing-card-zoom-divider {
+  position: relative;
+  z-index: 1;
+  width: 48px;
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.playing-card-zoom-short {
+  position: relative;
+  z-index: 1;
+  font-size: 13px;
+  line-height: 1.42;
+  color: rgba(244, 247, 245, 0.9);
+  padding: 0 4px;
+}
+
+.playing-card-zoom-bomb {
+  position: relative;
+  z-index: 1;
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fcd34d;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.playing-card-zoom-details {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  text-align: left;
+  margin-top: 2px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  padding: 7px 10px;
+}
+
+.playing-card-poker-zoom.theme-bonus {
+  border-color: rgba(224, 184, 76, 0.85);
+  background: linear-gradient(162deg, #3b3015 0%, #1c170a 62%, #120f07 100%);
+}
+.playing-card-poker-zoom.theme-bonus .playing-card-zoom-sym,
+.playing-card-poker-zoom.theme-bonus .playing-card-zoom-tag { color: #f6df96; }
+
+.playing-card-poker-zoom.theme-defense {
+  border-color: rgba(70, 196, 138, 0.82);
+  background: linear-gradient(162deg, #163a2a 0%, #0d2118 62%, #08150f 100%);
+}
+.playing-card-poker-zoom.theme-defense .playing-card-zoom-sym,
+.playing-card-poker-zoom.theme-defense .playing-card-zoom-tag { color: #8bf0c3; }
+
+.playing-card-poker-zoom.theme-tactic {
+  border-color: rgba(78, 196, 188, 0.78);
+  background: linear-gradient(162deg, #143638 0%, #0d2023 62%, #081417 100%);
+}
+.playing-card-poker-zoom.theme-tactic .playing-card-zoom-sym,
+.playing-card-poker-zoom.theme-tactic .playing-card-zoom-tag { color: #99f6e4; }
+
+.playing-card-poker-zoom.theme-curse {
+  border-color: rgba(192, 120, 232, 0.84);
+  background: linear-gradient(162deg, #331942 0%, #1d0f27 62%, #120918 100%);
+}
+.playing-card-poker-zoom.theme-curse .playing-card-zoom-sym,
+.playing-card-poker-zoom.theme-curse .playing-card-zoom-tag { color: #e9c9fc; }
+
+.playing-card-poker-zoom.theme-attack {
+  border-color: rgba(235, 102, 102, 0.84);
+  background: linear-gradient(162deg, #421818 0%, #240e0e 62%, #160909 100%);
+}
+.playing-card-poker-zoom.theme-attack .playing-card-zoom-sym,
+.playing-card-poker-zoom.theme-attack .playing-card-zoom-tag { color: #f9b2b2; }
+
+.playing-card-poker-zoom.theme-bomb {
+  border-color: rgba(245, 158, 11, 0.92);
+  background: linear-gradient(162deg, #47280a 0%, #261407 62%, #160b04 100%);
+  box-shadow: 0 0 28px rgba(245, 158, 11, 0.34), 0 18px 40px rgba(0, 0, 0, 0.55);
+}
+.playing-card-poker-zoom.theme-bomb .playing-card-zoom-sym,
+.playing-card-poker-zoom.theme-bomb .playing-card-zoom-tag { color: #fcd34d; }

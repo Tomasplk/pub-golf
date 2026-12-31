@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 + UX-/Clean-UI-Update + Etappe 3 (34-Karten-Deck) + Finale/Siegerehrung + **Finales Ein-Screen-UX- & Optik-Paket (Code-Freeze)** (`?v=20261231h`).
+> Stand: Etappe 2 + UX-/Clean-UI-Update + Etappe 3 (34-Karten-Deck) + Finale/Siegerehrung + **Finales Release-Paket** (`?v=20261231m`).
 
 ## 1. Projektüberblick & Tech-Stack
 
@@ -94,11 +94,15 @@
      - Audit- & Stresstest-Hardening: Z-Index-Pyramide (`#modal-root` `150` < `#gathering-modal-root` `160` < `#rule-draft-root` `165` < `#court-modal-root` `185` < `#finale-modal-root` `190` < `#card-challenge-root` `195` < `#banner-root` `200` < `#confirm-overlay` `10000` < `#toast-root` `10100`), `courtCount` nur für echte Gerichts-/Fix-Urteile (`isGenuineCourtEntry`), `Mulligan` nur gegen kleines Verschütten (`+1`) / `Fehltritt-Retter` exklusiv gegen `+2`, Last-Hole-Handicap (`1 Karte + 1 Rad = +2` am letzten Loch), `Zeitbombe`-Off-by-One (`age: 1` nach Ziehen → 25/40/50 %), `cardBlockedByCard` getrennt von Glücksrad-Undo, `pendingBunkerCard`-Ablauf bei Lochwechsel, `Blinde Karte weg`-Admin-Undo mit Karten-Rückgabe, Spät-Einsteiger-Kronenschutz in `reconcileEvaluatedHole`, Cleanup offener `cardChallenges` beim Pausieren/Entfernen, Auto-Fokus bei neuem Extra-Loch, einladender Start-Hinweis vor Loch 1 (`.hole-start-welcome`), `Deine Karten (X/2) · Lexikon ⓘ` im `Loch`-Tab, kompakter `📜 Live-Verlauf öffnen`-Button im `Regeln`-Tab, `Caddy-Tausch`-Bestätigung, `Prost-Steuer` `Erledigt`-Button & minimaler Network-First PWA Service Worker (`sw.js` inkl. `no-cache`-Navigations-Revalidierung & sofortiger Registrierung bei `readyState === "complete"`).
 
    - **Finales UX- & Optik-Feinschliff-Paket / Code-Freeze (`?v=20261231h`):**
-     - **Ein-Screen-`Loch`-Tab (ohne Scrollen auf `390×844`, `375×812` & `360×740`):** Ultra-kompakte 1-Zeilen-Schritte-Leiste (`Check-in → Trinken → Auswerten`), Live-Rangliste + kleiner `📣 Versammlung`-Button inline in einer 26px-Zeile (`0 px` Extra-Höhe), kompakte `.past-compact-box` für ausgewertete Löcher mit identischer Höhe wie aktive Löcher.
+     - **Ein-Screen-`Loch`-Tab (ohne Scrollen auf `390×844`, `375×812` & `360×740`):** Ultra-kompakte 1-Zeilen-Schritte-Leiste (`Check-in → Trinken → Auswerten`), Live-Rangliste inline (`0 px` Extra-Höhe), feste einheitliche Mittelkarten-Höhe (`--hole-stage-h`) zwischen Route/Pre-Check-in, aktivem Loch und ausgewertetem Loch (`.past-compact-box`), animierter Live-Punkt (`.waiting-live-dot`) statt Sanduhr bei „Warte noch auf…“, sowie Versammlungs-SVG-Button (`#btn-gathering-header`) oben im App-Header in der Reihenfolge `ⓘ Info` → `Versammlung` → `(Fix)` → `Petzen`.
      - **Blaues 2-Spalten-Regelboard & inline Tisch-Events:** `.hole-rules-panel.is-blue` (`grid-template-columns: 1fr 1fr`, farblich klar von den Spielkarten getrennt) inkl. kompakter `.hole-table-event-chip` für z. B. `Prost-Steuer` mit `✓ Erledigt`-Button.
      - **UNO-/Poker-Hochformat-Spielkarten (2:3) & blockierendes 3-Karten-Pop-up:** Handkarten als leicht aufgefächerte Hochformat-Spielkarten (`.playing-card-poker`, Typ-Farben, Eck-Symbol, großes Center-Icon, Titel; 0 Karten = gestrichelter Karten-Slot). Bei 3+ Handkarten öffnet sich sofort das nicht wegklickbare `#hand-overflow-root` (`z-index: 192`, `syncHandOverflowOverlay()`) im Spielkarten-Design.
      - **Karten-Lexikon überall direkt greifbar:** `Lexikon ⓘ` im `Loch`-Tab öffnet `openCardLexiconModal()` direkt als scrollbares Pop-up über dem `Loch`-Tab; zusätzlich eigene aufklappbare Karten-Lexikon-Sektion im `Regeln`-Tab (`showAllCardsPool`).
      - **3 Feinschliff-Fixes:** `Escape` schließt `#modal-root` & `#finale-modal-root` (blockierende `#confirm-overlay`, `#card-challenge-root` & `#hand-overflow-root` bleiben geschützt); `overscroll-behavior: contain` auf `.finale-body` & `.modal-body`; 1-Zeilen-Hinweis im `ruleDraft`-Pop-up bei pausiertem/entferntem Loch-Boss.
+
+   - **Optik-Upgrades & Swarm-Audit-Hardening (`?v=20261231j` & `?v=20261231k`):**
+     - **7 visuelle Upgrades (`?v=20261231j`):** Warmes Bernstein-/Kupfer-Amber für `.hole-rules-panel.is-blue`, 3D-Card-Flip-Animation (`.playing-card-poker.is-just-drawn`, `state.seenCardUids`), inline Golf-Scorecard-Badges am Stepper (`getLiveStepperGolfBadge`: Hole-in-One / Birdie / Par / Bogey / Deckel / Über Max, 0 px Extra-Höhe), Dark-Gold-Casino-Glücksrad (Messing-Bezel + 24 Rim-Lights + `.is-winning-slice`), violettes „⚡ Verflucht“-Styling (`.hole-card.is-cursed` + klickbares Badge), monochrome SVG-Pokal-/Award-Icons im Banner & Finale, doppelter Versammlung-Button aus dem `Karte`-Tab entfernt.
+     - **Swarm-Audit-Hardening (`?v=20261231k`) & Abschluss-Feinschliff (`?v=20261231l`):** `copyTextSafe()` definiert; `solo_fluch` schließt Custom- & Gruppen-Regeln aus; `isTargetBucketLastHole()` pro Bucket exakt; `calcEffectiveScorePreload()` nutzt `originalPreload`; `drawCardForPlayer()` setzt `age: 1` direkt, blockiert 2. Bombe beim selben Spieler, nutzt Rang-Cutoff & `Math.max(2, Math.round(activeCount * 0.25))` für Pool 3; `isGenuineCourtEntry()` schließt Freisprüche (`free`/`freispruch`/`d_free`) aus, damit Unschuldige „Engel des Abends“ bleiben; lückenloser Read-Only-Schutz nach Turnier-Ende; vergrößerte Hochformat-Spielkarte (`.playing-card-poker-zoom`) beim Antippen eigener Handkarten; Bestätigung beim 2er-Stechen; Pre-Check-in zeigt `drinkAlt` & Next-Hole-Effekte; alle Effekt-Pills & `Prost-Steuer` antippbar; 1 FIFO-Regel volle Breite (`:only-child`); Spät-Einsteiger-Stepper mit Live-Golf-Badge; klareres „Nicht konterbar“-Wording bei Next-Hole-Karten; noch kompaktere `360×740`-Styles; `sw.js` cacht nie `?token=`/`?player=` & nutzt gültigen `503`-Offline-Fallback.
 
 ## 5. Offen / Nächster Schritt
 
@@ -111,20 +115,20 @@
 - Cache-Busting erfolgt manuell über `?v=...` in `index.html`, `app.js`, `features.js`, `finale.js` und `sw.js` (beim Ändern immer gemeinsam hochzählen).
 - Wird ein Handicap erst rückgängig gemacht, nachdem das betreffende Loch bereits ausgewertet wurde, rechnet die Scorecard/Breakdown sofort korrekt neu. Bei Admin-Scoreänderung oder -löschung werden Sieger, Loch-Boss und Kronen ausgewerteter Löcher gemeinsam neu abgeglichen.
 
-## 7. Code-Index (Stand `?v=20261231h`)
+## 7. Code-Index (Stand `?v=20261231m`)
 
-- **Dateiumfang:** `index.html` (291 Z.), `style.css` (4821 Z.), `data.js` (2116 Z.), `features.js` (1642 Z.), `finale.js` (518 Z.), `sw.js` (41 Z.), `app.js` (12085 Z.)
-- **`state` in `app.js` (Z. 137–210):** ergänzt um `showAllCardsPool`, `renderedHandOverflowKey`, `overflowPlayFlowActive` (zusätzlich zu `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `room`, `tab`, `scoreTabView`, `mapMode`, `viewedHoleId`, `finaleOpenManual`, `dismissedFinaleAt`, `stechenDuelType`, `stechenDraftIds` usw.)
-- **Z-Index-Pyramide:** `#modal-root` (`150`) < `#gathering-modal-root` (`160`) < `#rule-draft-root` (`165`) < `#court-modal-root` (`185`) < `#finale-modal-root` (`190`) < `#hand-overflow-root` (`192`) < `#card-challenge-root` (`195`) < `#banner-root` (`200`) < `#confirm-overlay` (`10000`) < `#toast-root` (`10100`)
+- **Dateiumfang:** `index.html` (309 Z.), `style.css` (5057 Z.), `data.js` (2132 Z.), `features.js` (1657 Z.), `finale.js` (531 Z.), `sw.js` (50 Z.), `app.js` (12275 Z.)
+- **`state` in `app.js` (Z. 137–215):** ergänzt um `showAllCardsPool`, `renderedHandOverflowKey`, `overflowPlayFlowActive`, `seenCardUids` (zusätzlich zu `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `room`, `tab`, `scoreTabView`, `mapMode`, `viewedHoleId`, `finaleOpenManual`, `dismissedFinaleAt`, `stechenDuelType`, `stechenDraftIds` usw.)
+- **Z-Index-Pyramide:** `#modal-root` (`150`) < `#rule-draft-root` (`165`) < `#court-modal-root` (`185`) < `#finale-modal-root` (`190`) < `#gathering-modal-root` (`191`) < `#hand-overflow-root` (`192`) < `#card-challenge-root` (`195`) < `#banner-root` (`200`) < `#confirm-overlay` (`10000`) < `#toast-root` (`10100`)
 - **`data.js` (Kernfunktionen):**
   - Konstanten & Regeln: `DEFAULT_SETTINGS`, `DRINK_CATEGORIES`, `BASIC_RULES`, `FIFO_RULES`, `WHEEL_SLICES`, `DIRECT_PENALTIES`, `CARDS` (34 Karten)
-  - Scoring & Buckets: `calcHoleDrinkScore`, `computeShiftedBuckets` (Z. 785), `isNextHoleLastHole` (Z. 838), `updateWheelHandicapBuckets` (Z. 843), `isGenuineCourtEntry` (Z. 1072), `buildStandingTieKey` (Z. 1079), `computePlayerScoreBreakdown` (Z. 1083), `computeStandings` (Z. 1289)
+  - Scoring & Buckets: `calcHoleDrinkScore`, `computeShiftedBuckets`, `isNextHoleLastHole`, `isTargetBucketLastHole`, `updateWheelHandicapBuckets`, `isGenuineCourtEntry`, `buildStandingTieKey`, `computePlayerScoreBreakdown`, `computeStandings`, `pickFifoOptions`, `drawStarterCard`, `drawCardForPlayer`
 - **`features.js` (Kernfunktionen):**
   - Modals & Stepbar: `confirmAction`, `confirmCriticalAction`, `openReportViolationModal`, `openFixedPenaltyModal`, `renderStepBar`
   - Golfplatz-SVG & Leaflet: `computePlayerMapPositions`, `buildPlayerMapStatusStrip`, `buildGolfFlagSvg`, `buildCourseSvg`, `ensureLeafletMap`, `locateUserOnMap`, `searchMapPlaces`
   - FIFO & Glücksrad: `pickNextFifoRule`, `buildWheelSvg`, `computeWheelSpinTarget`
 - **`finale.js` (Kernfunktionen):**
-  - `findUnresolvedFinaleTies` (Z. 32), `computeFinaleData` (Z. 98), `buildFinaleShareText` (Z. 221), `buildConfettiHtml` (Z. 256), `buildFinaleOverlayHtml` (Z. 295)
+  - `findUnresolvedFinaleTies`, `computeFinaleData`, `buildFinaleShareText`, `buildConfettiHtml`, `buildFinaleOverlayHtml`
 - **`app.js` (Kernfunktionen):**
-  - Finale & Read-Only: `isTournamentFinished` (Z. 488), `isCardChallengeBlocking` (Z. 492), `syncFinaleOverlay` (Z. 5330), `finishTournament` (Z. 5379), `reopenTournament` (Z. 5457), `resolveFinaleStechen` (Z. 5488), `shareFinaleResult` (Z. 5509), `dismissTableEvent` (Z. 5524)
+  - Finale & Read-Only: `isTournamentFinished`, `isCardChallengeBlocking`, `copyTextSafe`, `syncFinaleOverlay`, `finishTournament`, `reopenTournament`, `resolveFinaleStechen`, `shareFinaleResult`, `dismissTableEvent`
   - Kern-Views: `renderAll`, `renderHoleTab`, `renderRouteTab`, `renderScorecardTab`, `renderCardsTab`, `renderRulesTab`, `renderAdminTab`, `bindEvents`, `boot`

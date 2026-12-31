@@ -10,9 +10,10 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <title>Pub Golf Turnier</title>
   <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
-  <link rel="stylesheet" href="./style.css?v=20261231h" />
+  <link rel="stylesheet" href="./style.css?v=20261231m" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -168,6 +169,13 @@
             <path d="M12 8h.01" />
           </svg>
         </button>
+        <button type="button" id="btn-gathering-header" class="icon-btn icon-btn-gather" data-action="open-gathering-modal" title="Versammlung ausrufen" aria-label="Versammlung ausrufen">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 11v2a1 1 0 0 0 1 1h2l4.5 4V6L6 10H4a1 1 0 0 0-1 1z" />
+            <path d="M14.5 9a3.5 3.5 0 0 1 0 6" />
+            <path d="M17.5 6.5a7 7 0 0 1 0 11" />
+          </svg>
+        </button>
         <button type="button" id="btn-fix-penalty" class="btn-fix-header hidden" data-action="open-fixed-penalty" title="Fix-Strafe buchen (Admin)" aria-label="Fix-Strafe buchen">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
@@ -196,7 +204,17 @@
 
     <!-- Banner für abgeschlossenes Turnier (Read-Only + Siegerehrung erneut öffnen) -->
     <button type="button" id="finished-banner" class="finished-banner hidden" data-action="open-finale">
-      <span>🏆 Turnier beendet</span>
+      <span class="finished-banner-title">
+        <svg class="ui-svg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6" />
+          <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18" />
+          <path d="M4 22h16" />
+          <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22" />
+          <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22" />
+          <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z" />
+        </svg>
+        <span>Turnier beendet</span>
+      </span>
       <span class="finished-banner-cta">Siegerehrung öffnen →</span>
     </button>
 
@@ -285,7 +303,7 @@
 
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
-  <script src="./config.js?v=20261231h"></script>
-  <script type="module" src="./app.js?v=20261231h"></script>
+  <script src="./config.js?v=20261231m"></script>
+  <script type="module" src="./app.js?v=20261231m"></script>
 </body>
 </html>
