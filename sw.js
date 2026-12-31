@@ -3,7 +3,7 @@
    Ermöglicht den Android-Install-Prompt ohne Firebase oder
    config.js zu cachen.
 ========================================================= */
-const CACHE_NAME = "pub-golf-shell-v20261231n";
+const CACHE_NAME = "pub-golf-shell-v20261231o";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -28,7 +28,8 @@ self.addEventListener("fetch", (event) => {
 
   const isNavigate = req.mode === "navigate";
   const hasSensitiveQuery = url.searchParams.has("token") || url.searchParams.has("player");
-  const cacheKey = isNavigate ? new Request(new URL("./index.html", self.location.origin)) : req;
+  const scopeBase = self.registration?.scope || self.location.href;
+  const cacheKey = isNavigate ? new Request(new URL("./index.html", scopeBase)) : req;
 
   event.respondWith(
     (isNavigate ? fetch(req.url, { cache: "no-cache", redirect: "follow" }) : fetch(req))
@@ -40,7 +41,7 @@ self.addEventListener("fetch", (event) => {
         return res;
       })
       .catch(async () => {
-        const cached = (await caches.match(cacheKey)) || (isNavigate ? await caches.match("./") : null);
+        const cached = (await caches.match(cacheKey)) || (isNavigate ? await caches.match(new URL("./", scopeBase)) : null);
         return cached || new Response("Offline – Pub Golf benötigt eine Verbindung.", {
           status: 503,
           headers: { "Content-Type": "text/plain; charset=utf-8" }
