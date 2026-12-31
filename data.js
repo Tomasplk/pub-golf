@@ -646,23 +646,42 @@ export function isShotHole(drinkCategory, par) {
   return drinkCategory === "shot" || Number(par) === 1;
 }
 
-export function calcHoleDrinkScore({ actualSips, preloadApplied = 0, par, deckel, drinkCategory, hasGegenwind = false }) {
+export function calcHoleDrinkScore({
+  actualSips,
+  preloadApplied = 0,
+  par,
+  deckel,
+  drinkCategory,
+  hasGegenwind = false,
+  schluckRabatt = false,
+  parSaver = false
+}) {
   const basePar = Math.max(1, Number(par) || 3);
   const baseDeckel = Math.max(1, Number(deckel) || 3);
   const shot = isShotHole(drinkCategory, basePar);
   const cleanSips = Math.max(0, Number(actualSips) || 0);
   const cleanPreload = Math.max(0, Number(preloadApplied) || 0);
+  let score = 0;
   if (cleanSips === 0 && !shot) {
-    return Math.min(baseDeckel, cleanPreload);
+    score = Math.min(baseDeckel, cleanPreload);
+  } else {
+    const maxCountedSips = calcMaxCountedSips(basePar, baseDeckel);
+    if (cleanSips > maxCountedSips) {
+      score = baseDeckel + 1;
+    } else {
+      const effectivePar = hasGegenwind && !shot && basePar > 1 ? basePar - 1 : basePar;
+      const effectiveSips = cleanSips + cleanPreload;
+      const floor = shot ? 0 : -3;
+      score = Math.min(baseDeckel, Math.max(floor, effectiveSips - effectivePar));
+    }
   }
-  const maxCountedSips = calcMaxCountedSips(basePar, baseDeckel);
-  if (cleanSips > maxCountedSips) {
-    return baseDeckel + 1;
+  if (parSaver && score > 0) {
+    score = Math.max(0, score - 1);
   }
-  const effectivePar = hasGegenwind && !shot && basePar > 1 ? basePar - 1 : basePar;
-  const effectiveSips = cleanSips + cleanPreload;
-  const floor = shot ? 0 : -3;
-  return Math.min(baseDeckel, Math.max(floor, effectiveSips - effectivePar));
+  if (schluckRabatt) {
+    score -= 1;
+  }
+  return score;
 }
 
 export function calcSkipScore(deckel) {
@@ -699,6 +718,7 @@ export function createEmptyBuckets() {
       wheelHandicap: 0,
       wheelHandicapHistoryIds: [],
       cardBlocked: false,
+      cardBlockedByCard: false,
       cardBlockedHistoryIds: [],
       getraenkDiktator: null,
       soloFluch: null,
@@ -710,6 +730,7 @@ export function createEmptyBuckets() {
       wheelHandicap: 0,
       wheelHandicapHistoryIds: [],
       cardBlocked: false,
+      cardBlockedByCard: false,
       cardBlockedHistoryIds: [],
       getraenkDiktator: null,
       soloFluch: null,
@@ -779,28 +800,34 @@ export function computeShiftedBuckets(player) {
     ...previousAfterHistoryIds
   ];
   const cardBlockedHistoryIds = toArray(oldNext.cardBlockedHistoryIds);
+  const cardBlockedByCard = Boolean(oldNext.cardBlockedByCard);
 
   return {
     activeThisHole: {
       cardHandicap: Number(oldNext.cardHandicap) || 0,
       wheelHandicap: activeWheel,
       wheelHandicapHistoryIds: activeHistoryIds,
-      cardBlocked: Boolean(oldNext.cardBlocked),
+      cardBlocked: Boolean(oldNext.cardBlocked || cardBlockedByCard || cardBlockedHistoryIds.length > 0),
+      cardBlockedByCard,
       cardBlockedHistoryIds,
       getraenkDiktator: oldNext.getraenkDiktator || null,
       soloFluch: oldNext.soloFluch || null,
       windschattenFrom: oldNext.windschattenFrom || null,
-      curses: []
+      curses: toArray(oldNext.curses),
+      curseDetails: toArray(oldNext.curseDetails)
     },
     pendingNextHole: {
       cardHandicap: 0,
       wheelHandicap: pendingWheel,
       wheelHandicapHistoryIds: afterHistoryIds.slice(0, pendingWheel),
       cardBlocked: false,
+      cardBlockedByCard: false,
       cardBlockedHistoryIds: [],
       getraenkDiktator: null,
       soloFluch: null,
-      windschattenFrom: null
+      windschattenFrom: null,
+      curses: [],
+      curseDetails: []
     },
     pendingAfterNext: {
       wheelHandicap: pendingAfterWheel,
@@ -809,7 +836,16 @@ export function computeShiftedBuckets(player) {
   };
 }
 
-export function updateWheelHandicapBuckets(player, historyId, { remove = false, preferredBucket = null } = {}) {
+export function isNextHoleLastHole(room) {
+  const openHoles = getSortedHoles(room).filter((h) => h && !h.evaluated);
+  return openHoles.length <= 2;
+}
+
+export function updateWheelHandicapBuckets(
+  player,
+  historyId,
+  { remove = false, preferredBucket = null, allowCombineWithCard = false } = {}
+) {
   const bucketNames = ["activeThisHole", "pendingNextHole", "pendingAfterNext"];
   const nextPlayer = { ...player };
   for (const name of bucketNames) {
@@ -818,6 +854,11 @@ export function updateWheelHandicapBuckets(player, historyId, { remove = false, 
       wheelHandicapHistoryIds: toArray(player?.[name]?.wheelHandicapHistoryIds)
     };
   }
+  const hasCapacityForWheel = (bucket) => {
+    const wheelCount = Number(bucket?.wheelHandicap) || 0;
+    const cardCount = Number(bucket?.cardHandicap) || 0;
+    return allowCombineWithCard ? wheelCount < 1 : (wheelCount + cardCount) < 1;
+  };
 
   if (remove) {
     const targetBucket = bucketNames.find((name) =>
@@ -829,7 +870,7 @@ export function updateWheelHandicapBuckets(player, historyId, { remove = false, 
     bucket.wheelHandicapHistoryIds = bucket.wheelHandicapHistoryIds.filter((id) => id !== historyId);
     if (
       targetBucket === "pendingNextHole" &&
-      (Number(bucket.wheelHandicap) || 0) < 1 &&
+      hasCapacityForWheel(bucket) &&
       (Number(nextPlayer.pendingAfterNext?.wheelHandicap) || 0) > 0
     ) {
       const afterIds = nextPlayer.pendingAfterNext.wheelHandicapHistoryIds;
@@ -846,7 +887,9 @@ export function updateWheelHandicapBuckets(player, historyId, { remove = false, 
   );
   if (existingBucket) return { player: nextPlayer, targetBucket: existingBucket, changed: false };
 
-  const available = (name) => name === "pendingAfterNext" || (Number(nextPlayer[name].wheelHandicap) || 0) < 1;
+  const available = (name) =>
+    name === "pendingAfterNext" ||
+    hasCapacityForWheel(nextPlayer[name]);
   const targetBucket = preferredBucket &&
     ["pendingNextHole", "pendingAfterNext"].includes(preferredBucket) &&
     available(preferredBucket)
@@ -1035,6 +1078,17 @@ export function calcEffectiveScorePreload(score, historyMap = {}) {
   return Math.max(0, (Number(score?.preloadApplied) || 0) - inactiveCount);
 }
 
+export function isGenuineCourtEntry(entry) {
+  if (!entry || entry.undone) return false;
+  const rt = String(entry.resolutionType || entry.kind || "");
+  if (["card_attack", "card_bet", "bomb"].includes(rt)) return false;
+  return true;
+}
+
+export function buildStandingTieKey(row) {
+  return `tb_${Number(row?.totalScore) || 0}_${Number(row?.crowns) || 0}_${Number(row?.penaltiesTotal) || 0}_${Number(row?.courtCount) || 0}_${Number(row?.holeInOnes) || 0}`;
+}
+
 export function computePlayerScoreBreakdown(room, playerId) {
   const holes = getSortedHoles(room);
   const player = room?.players?.[playerId] || {};
@@ -1113,7 +1167,9 @@ export function computePlayerScoreBreakdown(room, playerId) {
             par: hole.par,
             deckel: hole.deckel,
             drinkCategory: hole.drinkCategory,
-            hasGegenwind: Boolean(entry.hasGegenwind)
+            hasGegenwind: Boolean(entry.hasGegenwind),
+            schluckRabatt: Boolean(entry.schluckRabatt),
+            parSaver: Boolean(entry.parSaver)
           });
         }
         const hcpSuffix = discardedHandicaps > 0
@@ -1199,6 +1255,13 @@ export function computePlayerScoreBreakdown(room, playerId) {
   if (player.bonusTotal) {
     bonusItems.push({ label: "Weitere Boni", points: -Number(player.bonusTotal) });
   }
+  for (const cb of toArray(player.cardBonuses)) {
+    if (!cb) continue;
+    const pts = Number(cb.points) || 0;
+    if (pts === 0) continue;
+    bonusPoints += pts;
+    bonusItems.push({ label: cb.label || "Karten-Bonus", points: pts });
+  }
   if (settings.dresscodeEnabled && player.dresscodeBonus) {
     bonusPoints -= 1;
     bonusItems.push({ label: "Dresscode-Bonus", points: -1 });
@@ -1206,7 +1269,12 @@ export function computePlayerScoreBreakdown(room, playerId) {
 
   // Wheel-Handicaps wirken ausschließlich direkt über den Lochscore (kein Doppelzählen).
   const handicapPoints = 0;
-  const courtCount = activeHistory.length;
+  const genuineCourtEntries = activeHistory.filter(isGenuineCourtEntry);
+  const courtCount = genuineCourtEntries.length;
+  const courtPenaltyPoints = genuineCourtEntries.reduce(
+    (sum, entry) => sum + (Number(entry.penaltyPointsAdded ?? entry.points ?? 0) || 0),
+    0
+  );
   const total = holePoints + penaltyPoints + handicapPoints + bonusPoints;
   return {
     playerId,
@@ -1217,6 +1285,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
     bonusItems,
     holePoints,
     penaltyPoints,
+    courtPenaltyPoints,
     handicapPoints,
     bonusPoints,
     courtCount,
@@ -1227,6 +1296,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
 export function computeStandings(room) {
   const holes = getSortedHoles(room);
   const playersMap = room?.players || {};
+  const tieBreakers = room?.finale?.tieBreakers || {};
 
   const rows = Object.entries(playersMap)
     .map(([id, p]) => ({ id, ...(p || {}) }))
@@ -1235,10 +1305,14 @@ export function computeStandings(room) {
       const breakdown = computePlayerScoreBreakdown(room, p.id);
       let lockedCount = 0;
       let holeInOnes = 0;
+      let totalSips = 0;
       for (const h of holes) {
         const sc = h.scores?.[p.id] ?? room?.scores?.[h.id]?.[p.id];
         if (sc && typeof sc === "object" && sc.locked !== false) {
           lockedCount += 1;
+          if (!sc.skipped && !sc.kulanzSkip && !sc.fullSpill && !sc.deliberateSpill && Number.isFinite(Number(sc.actualSips))) {
+            totalSips += Math.max(0, Number(sc.actualSips) || 0);
+          }
           const scoreItem = breakdown.holeItems.find((item) => item.holeId === h.id);
           const preloadApplied = scoreItem?.preloadApplied ?? sc.preloadApplied;
           if (!sc.skipped && !sc.kulanzSkip && !sc.fullSpill && !sc.deliberateSpill && !isShotHole(h.drinkCategory, h.par) && (Number(sc.actualSips) || 0) === 1 && (Number(preloadApplied) || 0) === 0) {
@@ -1246,19 +1320,23 @@ export function computeStandings(room) {
           }
         }
       }
-      return {
+      const row = {
         ...p,
         ...breakdown,
         holesScore: breakdown.holePoints,
         lockedCount,
         holeInOnes,
+        totalSips,
         penaltiesTotal: breakdown.penaltyPoints,
+        courtPenaltyPoints: breakdown.courtPenaltyPoints,
         courtCount: breakdown.courtCount,
         bonusTotal: -breakdown.bonusPoints,
         totalBonus: -breakdown.bonusPoints,
         dresscodeApplied: breakdown.bonusItems.some((item) => item.label === "Dresscode-Bonus"),
         totalScore: breakdown.total
       };
+      row.tieKey = buildStandingTieKey(row);
+      return row;
     });
 
   rows.sort((a, b) => {
@@ -1268,6 +1346,16 @@ export function computeStandings(room) {
     if ((a.penaltiesTotal || 0) !== (b.penaltiesTotal || 0)) return (a.penaltiesTotal || 0) - (b.penaltiesTotal || 0);
     if ((a.courtCount || 0) !== (b.courtCount || 0)) return (a.courtCount || 0) - (b.courtCount || 0);
     if ((b.holeInOnes || 0) !== (a.holeInOnes || 0)) return (b.holeInOnes || 0) - (a.holeInOnes || 0);
+    const tbOrder = toArray(tieBreakers[a.tieKey]?.orderedIds);
+    if (tbOrder.length > 0) {
+      const ia = tbOrder.indexOf(a.id);
+      const ib = tbOrder.indexOf(b.id);
+      if (ia !== -1 || ib !== -1) {
+        if (ia === -1) return 1;
+        if (ib === -1) return -1;
+        if (ia !== ib) return ia - ib;
+      }
+    }
     return String(a.name).localeCompare(String(b.name), "de");
   });
 
@@ -1280,12 +1368,15 @@ export function computeStandings(room) {
       continue;
     }
     activeIdx += 1;
-    const key = `${r.totalScore}|${r.crowns || 0}|${r.penaltiesTotal || 0}|${r.courtCount || 0}|${r.holeInOnes || 0}`;
+    const tbOrder = toArray(tieBreakers[r.tieKey]?.orderedIds);
+    const tbIdx = tbOrder.indexOf(r.id);
+    const key = tbIdx !== -1 ? `${r.tieKey}|tb:${tbIdx}` : r.tieKey;
     if (key !== lastKey) {
       currentRank = activeIdx;
       lastKey = key;
     }
     r.rank = currentRank;
+    r.tieResolved = tbIdx !== -1;
   }
 
   return rows;
@@ -1297,4 +1388,729 @@ export function isRuleEnabled(settings, ruleId) {
 
 export function isCardEnabled(settings, cardId) {
   return !settings?.disabledCardIds?.[cardId];
+}
+
+
+/* =========================================================
+   ETAPPE 3: VOLLSTÄNDIGES POWER-UP-KARTENDECK (34 KARTEN)
+   Alle Zufallswerte ausschließlich via crypto.getRandomValues
+========================================================= */
+export const MAX_HAND_CARDS = 2;
+
+export const CARD_POOL_LABELS = {
+  p1: "Pool 1 · Loch-Sieger",
+  p2: "Pool 2 · Mittelfeld",
+  p3: "Pool 3 · Comeback (ab Loch 3)",
+  bomb: "Sonderkarte · Alle Pools"
+};
+
+export const CARDS = [
+  // ---------- POOL 1: STARK (25 %) ----------
+  {
+    id: "birdie_bonus",
+    title: "Birdie-Bonus",
+    icon: "🐦",
+    theme: "bonus",
+    poolGroup: "p1",
+    tier: "p1_strong",
+    instant: "immediate",
+    short: "−1 Punkt sofort auf deine Scorecard.",
+    detail: "Sofortkarte: Belegt keinen Hand-Slot und zieht dir direkt beim Ziehen −1 Punkt auf der Scorecard ab.",
+    timing: "instant",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "schluck_rabatt",
+    title: "Schluck-Rabatt",
+    icon: "🎟️",
+    theme: "bonus",
+    poolGroup: "p1",
+    tier: "p1_strong",
+    instant: false,
+    short: "Immer −1 Punkt an diesem Loch.",
+    detail: "Streicht dir an diesem Loch pauschal 1 Punkt (auch bei Par oder Under-Par). Erzeugt kein künstliches Hole-in-One.",
+    timing: "before_score",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "freie_wahl",
+    title: "Freie Wahl",
+    icon: "🍹",
+    theme: "bonus",
+    poolGroup: "p1",
+    tier: "p1_strong",
+    instant: false,
+    short: "Leichteres Getränk derselben Preisklasse wählen.",
+    detail: "Du darfst dir am aktuellen Loch eine leichtere Getränke-Alternative derselben Preisklasse bestellen (z. B. Radler/Schorle statt Pils; respektiert Alkoholfrei).",
+    timing: "any",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "mulligan",
+    title: "Mulligan",
+    icon: "🛡️",
+    theme: "defense",
+    poolGroup: "p1",
+    tier: "p1_strong",
+    instant: false,
+    short: "Blockt Fluch, Bunker-Strafe, FIFO-Regel oder Verschütten.",
+    detail: "Reaktive Schutzkarte (zählt bei Konter nicht gegen das 1-Karte-Limit): Blockt 1 Fluch, 1 Bunker-Strafe (+2), 1 Schlag-Diebstahl, 1× eine aktive FIFO-Regel oder 1× kleines versehentliches Verschütten (+1; halbes Glas +2 ist exklusiv für Fehltritt-Retter). Einziges Mittel gegen Bunker-Strafe!",
+    timing: "reactive_or_manual",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1.15
+  },
+  {
+    id: "spiegel",
+    title: "Spiegel",
+    icon: "🪞",
+    theme: "defense",
+    poolGroup: "p1",
+    tier: "p1_strong",
+    instant: false,
+    short: "Wirft 1 gegnerischen Fluch auf den Angreifer zurück.",
+    detail: "Reaktive Konterkarte (zählt nicht gegen das 1-Karte-Limit): Reflektiert eine gegnerische Fluchkarte einmalig zurück auf den Angreifer (kein Ping-Pong-Loop). Blockt keine Bunker-Strafe und keinen Schlag-Diebstahl.",
+    timing: "reactive_only",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "regel_veto",
+    title: "Regel-Veto",
+    icon: "🚫",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_strong",
+    instant: false,
+    short: "Löscht 1 aktive Zusatzregel & du wählst aus 3 neuen.",
+    detail: "Entfernt sofort eine ausgewählte aktive FIFO-Zusatzregel vom Board und öffnet direkt eine neue 3er-Auswahl, bei der du die Ersatzregel bestimmst.",
+    timing: "any",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+
+  // ---------- POOL 1: TAKTIK / FUN (75 %) ----------
+  {
+    id: "zeitlupe",
+    title: "Zeitlupe",
+    icon: "⏱️",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    starterAllowed: true,
+    instant: false,
+    short: "1× kurz absetzen (max. 10 s), ohne neuen Schluck.",
+    detail: "Du darfst dein Glas an diesem Loch einmalig bis zu 10 Sekunden (gemeinsam am Tisch gezählt) absetzen, ohne dass der nächste Ansatz als neuer Schluck zählt.",
+    timing: "before_score",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "regel_freeze",
+    title: "Regel-Freeze",
+    icon: "❄️",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    alsoInP2Tactic: true,
+    starterAllowed: true,
+    instant: false,
+    short: "Für 1 Schluck immun gegen alle Zusatzregeln.",
+    detail: "Schützt dich für genau einen einzelnen Schluck vor allen aktuell aktiven FIFO-Zusatzregeln.",
+    timing: "before_score",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "regel_immunitaet",
+    title: "Regel-Immunität",
+    icon: "✨",
+    theme: "defense",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    instant: false,
+    short: "Ganzes Loch immun gegen alle Zusatzregeln.",
+    detail: "Schützt dich für das komplette aktuelle Loch vor allen aktiven FIFO-Zusatzregeln (seltener gewichtet).",
+    timing: "before_score",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 0.55
+  },
+  {
+    id: "schluck_spion",
+    title: "Schluck-Spion",
+    icon: "🕵️",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    alsoInP2Tactic: true,
+    starterAllowed: true,
+    instant: false,
+    short: "Sieh geheim die Handkarten eines Mitspielers.",
+    detail: "Wähle einen Mitspieler mit mindestens 1 Handkarte und sieh geheim seine Karten ein. Eine aktive Zeitbombe bleibt dabei strikt unsichtbar.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "with_visible_cards",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "reroll",
+    title: "Reroll",
+    icon: "🎲",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    alsoInP2Tactic: true,
+    starterAllowed: true,
+    instant: false,
+    short: "Mischt 3 Regelvorschläge neu — oder 1 aktive Regel.",
+    detail: "Ist gerade ein FIFO-Regelwahlfenster offen, mischt Reroll die 3 Vorschläge sofort neu (jeder Besitzer darf spielen). Sonst würfelst du eine gewählte aktive Zusatzregel neu aus.",
+    timing: "fifo_or_any",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "blind_tausch",
+    title: "Blind-Tausch",
+    icon: "🔀",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    starterAllowed: true,
+    instant: false,
+    short: "Tauscht 1 eigene Karte blind mit einem Mitspieler.",
+    detail: "Wähle eine deiner anderen Handkarten und einen Mitspieler mit mindestens 1 tauschbaren Karte. Zeitbomben werden nicht blind getauscht.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "with_swappable_cards",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "caddy_tausch",
+    title: "Caddy-Tausch",
+    icon: "🔁",
+    theme: "tactic",
+    poolGroup: "p1",
+    tier: "p1_tactic",
+    starterAllowed: true,
+    requiresCaddySwap: true,
+    instant: false,
+    short: "Physischer Gläsertausch (nur bei 0–1 Schluck).",
+    detail: "Tauscht physisch die Gläser inkl. Füllstand. Nur erlaubt bei 0–1 genommenem Schluck beider Spieler, kein Shot (Par 1) und gleicher Alkoholfrei-Status. Persönliche Flüche bleiben immer am Spieler gebunden!",
+    timing: "pre_sip2",
+    requiresTarget: true,
+    targetRule: "caddy_swap",
+    counterableBy: [],
+    weight: 0.9
+  },
+
+  // ---------- POOL 2: FLÜCHE (~65 %) ----------
+  {
+    id: "linkshaender",
+    title: "Linkshänder-Fluch",
+    icon: "🤚",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Ziel trinkt dieses Loch nur mit der schwachen Hand.",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Das Ziel darf das Glas an diesem Loch nur mit der schwachen Hand halten und trinken. Verstoß → Petzen!",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "zwei_haende",
+    title: "Zwei-Hände-Griff",
+    icon: "🙌",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Ziel hält das Glas beim Trinken mit beiden Händen.",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Jeder Schluck am aktuellen Loch muss mit beiden Händen am Glas genommen werden.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "becher_waechter",
+    title: "Becher-Wächter",
+    icon: "🍺",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Ziel darf das Glas zwischen Schlücken nicht abstellen.",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Das Ziel muss sein Glas zwischen den Schlücken halten und darf es nicht einfach abstellen.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "gegenwind",
+    title: "Gegenwind",
+    icon: "💨",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Par des Ziels sinkt um 1 (+1 schwerer).",
+    detail: "Gegnerischer Score-Fluch (konterbar mit Mulligan oder Spiegel): Das effektive Par des Ziels an diesem Loch sinkt um 1. Auf Par-1-Shots gesperrt.",
+    timing: "not_shot",
+    requiresTarget: true,
+    targetRule: "any_other_unlocked",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "steh_schluck",
+    title: "Steh-Schluck",
+    icon: "🧍",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Ziel trinkt jeden Schluck im Stehen & stößt an.",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Vor jedem Schluck aufstehen und mit jemandem anstoßen.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "funkstille",
+    title: "Funkstille",
+    icon: "🤐",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Ziel darf nicht sprechen, bis Glas leer/fertig ist.",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Das Ziel darf kein Wort sagen, bis das Glas geleert, der Deckel erreicht oder geskippt wurde.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "schatten_fluch",
+    title: "Schatten-Fluch",
+    icon: "👥",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Ziel trinkt nur mit dir (endet, wenn dein Glas leer ist).",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Das Ziel darf nur trinken, wenn du auch trinkst/anstößt. Endet sofort, sobald du dein Glas geleert bzw. eingetragen hast.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+  {
+    id: "der_butler",
+    title: "Der Butler",
+    icon: "🤵",
+    theme: "curse",
+    poolGroup: "p2",
+    tier: "p2_curse",
+    starterAllowed: true,
+    instant: false,
+    short: "Vertrauensperson hält das Glas des Ziels.",
+    detail: "Gegnerischer Fluch (konterbar mit Mulligan oder Spiegel): Das Ziel darf sein Glas an dieser Bar nicht selbst anfassen; eine gewählte Vertrauensperson hält es an den Mund (bleibt auch nach Caddy-Tausch am Spieler).",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "any_other",
+    counterableBy: ["mulligan", "spiegel"],
+    weight: 1
+  },
+
+  // ---------- POOL 2: TAKTIK & SELBST-BUFF (~35 %) ----------
+  {
+    id: "par_saver",
+    title: "Par-Saver",
+    icon: "⛳",
+    theme: "tactic",
+    poolGroup: "p2",
+    tier: "p2_tactic",
+    starterAllowed: true,
+    instant: false,
+    short: "Bei Over-Par automatisch −1 Punkt (min. Par).",
+    detail: "Zieht dir an diesem Loch genau −1 Punkt ab, falls du über Par landest (verbessert maximal bis Par 0; schwächer als Schluck-Rabatt).",
+    timing: "before_score",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "fehltritt_retter",
+    title: "Fehltritt-Retter",
+    icon: "🧻",
+    theme: "defense",
+    poolGroup: "p2",
+    tier: "p2_tactic",
+    starterAllowed: true,
+    instant: false,
+    short: "Neutralisiert 1× versehentliches Verschütten (+1/+2).",
+    detail: "Schützt dich einmalig vor einer Fix-Strafe wegen versehentlichem Verschütten (Pfütze +1 oder halbes Glas +2; gilt nicht bei vollem Glas oder Absicht).",
+    timing: "any",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "prost_steuer",
+    title: "Prost-Steuer",
+    icon: "🥂",
+    theme: "tactic",
+    poolGroup: "p2",
+    tier: "p2_tactic",
+    starterAllowed: true,
+    instant: false,
+    short: "Alle müssen beim nächsten Schluck mit dir anstoßen.",
+    detail: "Wird für alle sichtbar über dem Loch angezeigt: Beim nächsten Schluck müssen alle Mitspieler mit dir anstoßen — wer es vergisst, darf gepetzt werden!",
+    timing: "any",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+
+  // ---------- POOL 3: COMEBACK (60 % ab nach Loch 2) ----------
+  {
+    id: "albatross",
+    title: "Albatross",
+    icon: "🦅",
+    theme: "bonus",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: "immediate",
+    short: "−2 Punkte sofort auf deine Scorecard.",
+    detail: "Starke Comeback-Sofortkarte: Belegt keinen Hand-Slot und zieht dir sofort −2 Punkte auf der Scorecard ab.",
+    timing: "instant",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 0.9
+  },
+  {
+    id: "bunker_strafe",
+    title: "Bunker-Strafe",
+    icon: "🏖️",
+    theme: "attack",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: "target_prompt",
+    short: "Ziel vor/gleichauf kassiert +2 (nur Mulligan blockt).",
+    detail: "Sofortkarte mit Zielwahl: Wähle einen Spieler vor dir oder gleichauf (Standard: Platz 1) für +2 Strafpunkte. Nur durch Mulligan blockbar (nicht Spiegel). Max. 1× pro Loch auf denselben Platz-1-Spieler.",
+    timing: "instant_target",
+    requiresTarget: true,
+    targetRule: "bunker_ahead_or_tied",
+    counterableBy: ["mulligan"],
+    weight: 1
+  },
+  {
+    id: "getraenk_diktator",
+    title: "Getränk-Diktator",
+    icon: "👑",
+    theme: "attack",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Wähle 2 faire Drink-Optionen fürs Ziel (nächstes Loch).",
+    detail: "Du gibst einem Spieler vor/gleichauf für sein nächstes Loch 2 faire Getränke-Optionen derselben Preisklasse vor (respektiert Alkoholfrei & No-Gos).",
+    timing: "next_hole",
+    requiresTarget: true,
+    targetRule: "ahead_or_tied",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "start_handicap",
+    title: "Start-Handicap (+1)",
+    icon: "⛳",
+    theme: "attack",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Ziel startet nächstes Loch mit +1 Vorbelastung.",
+    detail: "Belegt ein Ziel vor/gleichauf fürs nächste Loch mit +1 Vorbelastungs-Schluck (erschwert Hole-in-One & Krone). Gesperrt, wenn das Ziel dort bereits ein Handicap +1 hat.",
+    timing: "next_hole",
+    requiresTarget: true,
+    targetRule: "ahead_or_tied_no_hcp",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "karten_sperre",
+    title: "Karten-Sperre",
+    icon: "🔒",
+    theme: "attack",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Ziel darf nächstes Loch keine aktive Karte spielen.",
+    detail: "Sperrt einem Spieler vor/gleichauf am nächsten Loch das Ausspielen aktiver Handkarten. Reaktive Konterkarten (Mulligan / Spiegel) bleiben erlaubt.",
+    timing: "next_hole",
+    requiresTarget: true,
+    targetRule: "ahead_or_tied",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "solo_fluch",
+    title: "Solo-Fluch",
+    icon: "🎯",
+    theme: "attack",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Exklusive Extra-Regel fürs Ziel am nächsten Loch.",
+    detail: "Hängt einem Spieler vor/gleichauf für das nächste Loch eine zufällige Mini-Regel aus dem FIFO-Pool ganz exklusiv an.",
+    timing: "next_hole",
+    requiresTarget: true,
+    targetRule: "ahead_or_tied",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "schlag_diebstahl",
+    title: "Schlag-Diebstahl",
+    icon: "🧲",
+    theme: "attack",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Du −1 Punkt, Ziel vor/gleichauf +1 Punkt.",
+    detail: "Verschiebt 1 Punkt vom gewählten Ziel (vor dir oder gleichauf) zu dir: Du bekommst −1 Bonus, das Ziel +1 Strafpunkt. Nur mit Mulligan blockbar.",
+    timing: "any",
+    requiresTarget: true,
+    targetRule: "ahead_or_tied",
+    counterableBy: ["mulligan"],
+    weight: 1
+  },
+  {
+    id: "windschatten",
+    title: "Windschatten",
+    icon: "🏎️",
+    theme: "tactic",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Schafft Ziel unter Par → du erhältst einen Mulligan.",
+    detail: "Markiere ein Ziel vor/gleichauf fürs nächste Loch: Schließt dieses Ziel dort unter Par ab, bekommst du automatisch eine Mulligan-Kopie auf die Hand!",
+    timing: "next_hole",
+    requiresTarget: true,
+    targetRule: "ahead_or_tied",
+    counterableBy: [],
+    weight: 1
+  },
+  {
+    id: "alles_oder_nichts",
+    title: "Alles oder Nichts",
+    icon: "🔥",
+    theme: "bonus",
+    poolGroup: "p3",
+    tier: "p3_comeback",
+    instant: false,
+    short: "Par oder besser → −2 Bonus · Über Par → +1 extra!",
+    detail: "Wette auf dich selbst (vor dem Eintragen aktivieren): Schaffst du an diesem Loch Par oder besser, bekommst du −2 Bonus. Landest du über Par, kassierst du +1 extra.",
+    timing: "before_score",
+    requiresTarget: false,
+    counterableBy: [],
+    weight: 1
+  },
+
+  // ---------- SONDERKARTE: ZEITBOMBE ----------
+  {
+    id: "zeitbombe",
+    title: "Zeitbombe",
+    icon: "💣",
+    theme: "bomb",
+    poolGroup: "bomb",
+    tier: "bomb",
+    instant: false,
+    short: "Geheim! Explodiert bei Loch-Auswertung (+1) — weiterreichen!",
+    detail: "Strikt geheim (nur für dich sichtbar). Zünder bei jeder Loch-Auswertung: 0 % → 25 % → 40 % → 50 % Cap (Alter bleibt beim Weiterreichen!). Max. 1× pro Loch weiterreichbar (kein Ping-Pong). Darf bei 3→2-Überlauf nicht abgeworfen werden.",
+    timing: "bomb",
+    requiresTarget: true,
+    targetRule: "bomb_pass",
+    counterableBy: [],
+    weight: 1
+  }
+];
+
+export const CARDS_BY_ID = Object.fromEntries(CARDS.map((c) => [c.id, c]));
+
+export function getCardDef(cardId) {
+  return CARDS_BY_ID[cardId] || null;
+}
+
+export function getBombDetonationChance(age = 0) {
+  const cleanAge = Math.max(0, Number(age) || 0);
+  if (cleanAge <= 0) return 0;
+  if (cleanAge === 1) return 25;
+  if (cleanAge === 2) return 40;
+  return 50;
+}
+
+export function getBombLimitForRoom(room) {
+  const activeCount = Object.values(room?.players || {}).filter((p) => p && !p.removed && !p.paused).length;
+  return activeCount >= 7 ? 2 : 1;
+}
+
+export function countActiveBombsInRoom(room) {
+  let count = 0;
+  for (const p of Object.values(room?.players || {})) {
+    if (!p || p.removed) continue;
+    const cards = toArray(p.handCards);
+    for (const c of cards) {
+      if (c && c.cardId === "zeitbombe") count += 1;
+    }
+  }
+  return count;
+}
+
+export function createCardInstance(cardId, extra = {}) {
+  const def = getCardDef(cardId);
+  if (!def) return null;
+  return {
+    uid: generateId("card"),
+    cardId: def.id,
+    acquiredAt: Date.now(),
+    ...(def.id === "zeitbombe" ? { age: 0, lastPassedHoleId: null, lastPassedFrom: null } : {}),
+    ...extra
+  };
+}
+
+function isCardPlayableInSettings(settings, card) {
+  if (!card) return false;
+  if (!isCardEnabled(settings, card.id)) return false;
+  if (card.requiresCaddySwap && !settings.caddySwapEnabled) return false;
+  if (card.id === "zeitbombe" && !settings.timeBombEnabled) return false;
+  return true;
+}
+
+function cryptoPickWeighted(cards) {
+  if (!cards.length) return null;
+  const scale = 100;
+  const weights = cards.map((c) => Math.max(1, Math.round((Number(c.weight) || 1) * scale)));
+  const total = weights.reduce((acc, w) => acc + w, 0);
+  let roll = cryptoRandInt(1, total);
+  for (let i = 0; i < cards.length; i += 1) {
+    roll -= weights[i];
+    if (roll <= 0) return cards[i];
+  }
+  return cards[cards.length - 1];
+}
+
+export function drawStarterCard(settings) {
+  const cleanSettings = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  const starterPool = CARDS.filter((c) => c.starterAllowed && isCardPlayableInSettings(cleanSettings, c));
+  const picked = cryptoPickWeighted(starterPool);
+  return picked ? createCardInstance(picked.id) : null;
+}
+
+export function drawCardForPlayer(room, playerId, { isHoleWinner = false, holeOrder = 1, standings = null } = {}) {
+  const settings = { ...DEFAULT_SETTINGS, ...(room?.settings || {}) };
+  if (!settings.cardsEnabled) return null;
+
+  // 1) Sonderkarte Zeitbombe (7 % Chance in Pool 1, 2 & 3, falls erlaubt & Cooldown abgelaufen)
+  const bombCooldown = Number(room?.cardsState?.bombCooldownHoles) || 0;
+  const bombDef = getCardDef("zeitbombe");
+  if (
+    bombDef &&
+    isCardPlayableInSettings(settings, bombDef) &&
+    bombCooldown <= 0 &&
+    countActiveBombsInRoom(room) < getBombLimitForRoom(room) &&
+    cryptoRandInt(1, 100) <= 7
+  ) {
+    return createCardInstance("zeitbombe", { age: 0 });
+  }
+
+  const rows = (standings || computeStandings(room)).filter((r) => !r.paused && !r.removed);
+  const myIdx = rows.findIndex((r) => r.id === playerId);
+  const myRow = myIdx >= 0 ? rows[myIdx] : null;
+  const isOverallLeader = Boolean(myRow && myRow.rank === 1);
+  const activeCount = rows.length;
+  const bottomSlots = activeCount >= 6 ? 2 : activeCount >= 4 ? 1 : (activeCount >= 2 ? 1 : 0);
+  const isInBottom25 = Boolean(
+    myIdx >= 0 &&
+    bottomSlots > 0 &&
+    myIdx >= activeCount - bottomSlots &&
+    !isOverallLeader
+  );
+
+  const p1Strong = CARDS.filter((c) => c.tier === "p1_strong" && isCardPlayableInSettings(settings, c));
+  const p1Tactic = CARDS.filter((c) => c.tier === "p1_tactic" && isCardPlayableInSettings(settings, c));
+  const p2Curse = CARDS.filter((c) => c.tier === "p2_curse" && isCardPlayableInSettings(settings, c));
+  const p2Tactic = CARDS.filter((c) => (c.tier === "p2_tactic" || c.alsoInP2Tactic) && isCardPlayableInSettings(settings, c));
+  const p3Comeback = CARDS.filter((c) => c.tier === "p3_comeback" && isCardPlayableInSettings(settings, c));
+  const p2All = [...p2Curse, ...p2Tactic];
+
+  const pickSection = (primary, primaryPct, secondary) => {
+    if (primary.length && secondary.length) {
+      return cryptoRandInt(1, 100) <= primaryPct ? cryptoPickWeighted(primary) : cryptoPickWeighted(secondary);
+    }
+    return cryptoPickWeighted(primary.length ? primary : secondary);
+  };
+
+  let picked = null;
+  if (isHoleWinner) {
+    // Pool 1 — Loch-Sieger: 25 % Stark / 75 % Taktik-Fun
+    picked = pickSection(p1Strong, 25, p1Tactic);
+  } else if (isOverallLeader) {
+    // Anti-Sandbagging: Gesamt-Führender (wenn nicht Loch-Sieger) → nur 75-%-Taktik-Sektion von Pool 1
+    picked = cryptoPickWeighted(p1Tactic.length ? p1Tactic : p2Tactic);
+  } else if (isInBottom25 && Number(holeOrder) >= 2) {
+    // Pool 3 — Hinten / Letzte ~25 % erst NACH Abschluss von Loch 2: 60 % Comeback / 40 % Pool-2-Mix
+    picked = pickSection(p3Comeback, 60, p2All);
+  } else {
+    // Pool 2 — Mittelfeld: 65 % Flüche / 35 % Taktik & Selbst-Buff
+    picked = pickSection(p2Curse, 65, p2Tactic);
+  }
+
+  if (!picked) {
+    const anyAllowed = CARDS.filter((c) => c.id !== "zeitbombe" && isCardPlayableInSettings(settings, c));
+    picked = cryptoPickWeighted(anyAllowed);
+  }
+  return picked ? createCardInstance(picked.id) : null;
+}
+
+export function getAheadOrTiedPlayerIds(room, actorId, standings = null) {
+  const rows = (standings || computeStandings(room)).filter((r) => !r.paused && !r.removed);
+  const actor = rows.find((r) => r.id === actorId);
+  if (!actor) return rows.filter((r) => r.id !== actorId).map((r) => r.id);
+  const actorScore = Number(actor.totalScore) || 0;
+  return rows
+    .filter((r) => r.id !== actorId && (Number(r.totalScore) || 0) <= actorScore)
+    .map((r) => r.id);
 }

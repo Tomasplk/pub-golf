@@ -22,14 +22,14 @@ import {
   buildPlayerShortCodes,
   escapeHtml,
   toArray
-} from "./data.js?v=20261231b";
+} from "./data.js?v=20261231g";
 
 function syncConfirmBodyModalLock() {
   const isOpen = (id) => {
     const el = document.getElementById(id);
     return Boolean(el && !el.classList.contains("hidden"));
   };
-  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || isOpen("gathering-modal-root") || Boolean(document.getElementById("confirm-overlay"));
+  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || isOpen("gathering-modal-root") || isOpen("finale-modal-root") || isOpen("card-challenge-root") || Boolean(document.getElementById("confirm-overlay"));
   document.body.classList.toggle("modal-open", anyOpen);
 }
 
@@ -490,6 +490,7 @@ export function openFixedPenaltyModal({
           <option value="${escapeHtml(penalty.id)}">${escapeHtml(penalty.label)} (+${penalty.points} Pkt)</option>
         `).join("")}
       </select>
+      <div id="fixed-shield-box" class="report-status-box mt-2" style="display:none;"></div>
     `,
     footerHtml: `
       <button type="button" class="btn btn-secondary" data-action="close-modal">Abbrechen</button>
@@ -497,28 +498,96 @@ export function openFixedPenaltyModal({
     `
   });
 
-  document.getElementById("fixed-submit-btn")?.addEventListener("click", async () => {
-    const targetId = document.getElementById("fixed-player")?.value;
-    const penaltyId = document.getElementById("fixed-type")?.value;
+  const getSpillShieldInfo = (player, penaltyId) => {
+    if (!player || !["spill_1", "spill_2"].includes(penaltyId)) return null;
+    const isSmallSpill = penaltyId === "spill_1";
+    if (player.activeThisHole?.fehltrittRetter) return { type: "fehltritt_active", label: "🧻 Fehltritt-Retter (aktiv)" };
+    if (isSmallSpill && player.activeThisHole?.mulliganManual) return { type: "mulligan_active", label: "🛡️ Mulligan (aktiv)" };
+    const cards = toArray(player.handCards);
+    if (cards.some((c) => c?.cardId === "fehltritt_retter")) return { type: "fehltritt_hand", label: "🧻 Fehltritt-Retter (auf der Hand)" };
+    if (isSmallSpill && cards.some((c) => c?.cardId === "mulligan")) return { type: "mulligan_hand", label: "🛡️ Mulligan (auf der Hand)" };
+    return null;
+  };
+
+  const playerSel = document.getElementById("fixed-player");
+  const typeSel = document.getElementById("fixed-type");
+  const shieldBox = document.getElementById("fixed-shield-box");
+  const submitBtnEl = document.getElementById("fixed-submit-btn");
+
+  const syncFixedShieldBox = () => {
+    const target = players.find((p) => p.id === playerSel?.value);
+    const shield = getSpillShieldInfo(target, typeSel?.value);
+    if (!shieldBox) return;
+    if (shield) {
+      shieldBox.style.display = "block";
+      shieldBox.classList.add("is-yellow");
+      const autoActive = shield.type.endsWith("_active");
+      shieldBox.innerHTML = autoActive
+        ? `<strong>${escapeHtml(shield.label)}</strong>: Verschütten wird automatisch neutralisiert (0 Pkt, Schutz wird verbraucht).`
+        : `<strong>${escapeHtml(shield.label)}</strong> vorhanden: Beim Einloggen kannst du den Schutz direkt anwenden (0 Pkt) oder normal buchen.`;
+      if (submitBtnEl) submitBtnEl.textContent = autoActive ? "Mit Schutz verbuchen (0 Pkt)" : "Strafe prüfen…";
+    } else {
+      shieldBox.style.display = "none";
+      shieldBox.classList.remove("is-yellow");
+      if (submitBtnEl) submitBtnEl.textContent = "Strafe einloggen";
+    }
+  };
+  playerSel?.addEventListener("change", syncFixedShieldBox);
+  typeSel?.addEventListener("change", syncFixedShieldBox);
+  syncFixedShieldBox();
+
+  submitBtnEl?.addEventListener("click", async () => {
+    const targetId = playerSel?.value;
+    const penaltyId = typeSel?.value;
     const target = players.find((player) => player.id === targetId);
     const penalty = FIXED_PENALTIES.find((item) => item.id === penaltyId);
     if (!target || !penalty) return;
 
-    const confirmed = await confirmAction({
-      title: "Fix-Strafe einloggen",
-      message: `${target.name}: „${penalty.label}“ (+${penalty.points} Punkt${penalty.points === 1 ? "" : "e"}${directOnly ? "" : ", kein Rad"}) verbindlich verbuchen?`,
-      confirmText: "Ja, verbuchen",
-      cancelText: "Abbrechen"
-    });
-    if (!confirmed) return;
+    const shield = getSpillShieldInfo(target, penalty.id);
+    let useSpillShield = false;
+    if (shield?.type.endsWith("_active")) {
+      const confirmed = await confirmAction({
+        title: "Verschütten durch Schutz neutralisieren?",
+        message: `${target.name} hat ${shield.label} aktiv — „${penalty.label}“ wird auf 0 Punkte neutralisiert und der Schutz verbraucht.`,
+        confirmText: "Ja, mit 0 Pkt verbuchen",
+        cancelText: "Abbrechen"
+      });
+      if (!confirmed) return;
+      useSpillShield = true;
+    } else if (shield?.type.endsWith("_hand")) {
+      const wantShield = await confirmAction({
+        title: "Schutzkarte gegen Verschütten einsetzen?",
+        message: `${target.name} hat ${shield.label}. Soll diese Karte jetzt verbraucht werden, um „${penalty.label}“ (+${penalty.points}) auf 0 Punkte zu neutralisieren?`,
+        confirmText: "Ja, Karte nutzen (0 Pkt)",
+        cancelText: "Nein, normal +Pkt buchen"
+      });
+      if (wantShield) {
+        useSpillShield = true;
+      } else {
+        const confirmedNormal = await confirmAction({
+          title: "Fix-Strafe ohne Schutz einloggen",
+          message: `${target.name}: „${penalty.label}“ (+${penalty.points} Punkt${penalty.points === 1 ? "" : "e"}${directOnly ? "" : ", kein Rad"}) verbindlich verbuchen?`,
+          confirmText: "Ja, verbuchen",
+          cancelText: "Abbrechen"
+        });
+        if (!confirmedNormal) return;
+      }
+    } else {
+      const confirmed = await confirmAction({
+        title: "Fix-Strafe einloggen",
+        message: `${target.name}: „${penalty.label}“ (+${penalty.points} Punkt${penalty.points === 1 ? "" : "e"}${directOnly ? "" : ", kein Rad"}) verbindlich verbuchen?`,
+        confirmText: "Ja, verbuchen",
+        cancelText: "Abbrechen"
+      });
+      if (!confirmed) return;
+    }
 
     if (state?.online === false) {
       showToast?.("Keine Verbindung – Fix-Strafe konnte nicht gespeichert werden.", "error");
       return;
     }
     const submitHoleId = state?.room ? getCurrentRuleHoleId(state.room) : "pre_game";
-    const submitBtn = document.getElementById("fixed-submit-btn");
-    const saved = await runSafeAction(submitBtn, () => bookCourtHistoryEntry({
+    const saved = await runSafeAction(submitBtnEl, () => bookCourtHistoryEntry({
         playerId: target.id,
         playerName: target.name,
         reason: penalty.label,
@@ -526,7 +595,8 @@ export function openFixedPenaltyModal({
         points: penalty.points,
         handicap: penalty.handicap || 0,
         ruleKey: `fixed:${penalty.id}`,
-        holeId: submitHoleId
+        holeId: submitHoleId,
+        useSpillShield
       }), "Fix-Strafe konnte nicht gespeichert werden. Bitte erneut versuchen.",
       (error) => showToast?.(error?.message || "Fix-Strafe konnte nicht gespeichert werden.", "error"));
     if (saved) closeModal();
@@ -538,10 +608,12 @@ export function openFixedPenaltyModal({
 ========================================================= */
 export function renderStepBar({ checkedIn, locked, evaluated }) {
   const steps = [
-    { key: "checkin", label: "Check-in", done: checkedIn },
-    { key: "drink", label: "Trinken", done: locked },
-    { key: "eval", label: "Auswerten", done: evaluated }
+    { key: "checkin", num: 1, label: "Check-in", done: Boolean(checkedIn) },
+    { key: "drink", num: 2, label: "Trinken", done: Boolean(locked) },
+    { key: "eval", num: 3, label: "Auswerten", done: Boolean(evaluated) }
   ];
+
+  const progress = evaluated ? 1 : locked ? 1 : checkedIn ? 0.5 : 0;
 
   // Erster offener Schritt gilt als aktiv
   let activeAssigned = false;
@@ -556,13 +628,13 @@ export function renderStepBar({ checkedIn, locked, evaluated }) {
       } else {
         cls += " is-upcoming";
       }
-      const dot = s.done ? "✓" : "";
+      const dot = s.done ? "✓" : String(s.num);
       const inner = `<span class="step-dot" aria-hidden="true">${dot}</span><span class="step-label">${escapeHtml(s.label)}</span>`;
       return `<div class="${cls}">${inner}</div>`;
     })
     .join("");
 
-  return `<div class="step-bar${evaluated ? " is-evaluated" : ""}" aria-label="Ablauf am Loch">${html}</div>`;
+  return `<div class="step-bar${evaluated ? " is-evaluated" : ""}" style="--step-progress:${progress};" aria-label="Ablauf am Loch">${html}</div>`;
 }
 
 /* =========================================================

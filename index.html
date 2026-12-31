@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
-  <link rel="stylesheet" href="./style.css?v=20261231b" />
+  <link rel="stylesheet" href="./style.css?v=20261231g" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -194,6 +194,12 @@
 
     <div id="rejoin-admin-banner" class="hidden"></div>
 
+    <!-- Banner für abgeschlossenes Turnier (Read-Only + Siegerehrung erneut öffnen) -->
+    <button type="button" id="finished-banner" class="finished-banner hidden" data-action="open-finale">
+      <span>🏆 Turnier beendet</span>
+      <span class="finished-banner-cta">Siegerehrung öffnen →</span>
+    </button>
+
     <!-- Banner für aktiven Admin Spieler-Switch -->
     <div id="host-switch-banner" class="host-switch-banner hidden">
       <span id="host-switch-label">Host-Switch aktiv</span>
@@ -220,14 +226,6 @@
         </svg>
         <span>Loch</span>
       </button>
-      <button type="button" class="nav-item" data-nav="route">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-          <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
-          <line x1="9" y1="3" x2="9" y2="18" />
-          <line x1="15" y1="6" x2="15" y2="21" />
-        </svg>
-        <span>Karte</span>
-      </button>
       <button type="button" class="nav-item" data-nav="scorecard">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <path d="M3 3h18v18H3z" />
@@ -235,6 +233,14 @@
           <path d="M9 21V9" />
         </svg>
         <span>Score</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="route">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
+          <line x1="9" y1="3" x2="9" y2="18" />
+          <line x1="15" y1="6" x2="15" y2="21" />
+        </svg>
+        <span>Karte</span>
       </button>
       <button type="button" class="nav-item" data-nav="rules">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -268,9 +274,15 @@
   <!-- Eigenes Overlay für Versammlung / Treffpunkt -->
   <div id="gathering-modal-root" class="modal-root gathering-root hidden" aria-hidden="true"></div>
 
+  <!-- Eigenes Synchron-Overlay für Runden-Ende, Stechen & Siegerehrung -->
+  <div id="finale-modal-root" class="modal-root finale-root hidden" aria-hidden="true"></div>
+
+  <!-- Eigenes blockierendes Overlay für eingehende Karten-Angriffe & Konter (Etappe 3) -->
+  <div id="card-challenge-root" class="modal-root card-challenge-root hidden" aria-hidden="true"></div>
+
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
-  <script src="./config.js?v=20261231b"></script>
-  <script type="module" src="./app.js?v=20261231b"></script>
+  <script src="./config.js?v=20261231g"></script>
+  <script type="module" src="./app.js?v=20261231g"></script>
 </body>
 </html>
