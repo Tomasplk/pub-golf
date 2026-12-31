@@ -67,7 +67,7 @@ import {
   computePlayerScoreBreakdown,
   calcEffectiveScorePreload,
   toArray
-} from "./data.js?v=20261231m";
+} from "./data.js?v=20261231n";
 
 import {
   renderStepBar,
@@ -100,13 +100,13 @@ import {
   openPlayerPickerModal,
   openReportViolationModal,
   openFixedPenaltyModal
-} from "./features.js?v=20261231m";
+} from "./features.js?v=20261231n";
 
 import {
   findUnresolvedFinaleTies,
   buildFinaleOverlayHtml,
   buildFinaleShareText
-} from "./finale.js?v=20261231m";
+} from "./finale.js?v=20261231n";
 
 /* =========================================================
    LOCAL STORAGE KEYS

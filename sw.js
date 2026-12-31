@@ -3,7 +3,7 @@
    Ermöglicht den Android-Install-Prompt ohne Firebase oder
    config.js zu cachen.
 ========================================================= */
-const CACHE_NAME = "pub-golf-shell-v20261231m";
+const CACHE_NAME = "pub-golf-shell-v20261231n";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());

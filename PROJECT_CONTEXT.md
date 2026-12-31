@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 + UX-/Clean-UI-Update + Etappe 3 (34-Karten-Deck) + Finale/Siegerehrung + **Finales Release-Paket** (`?v=20261231m`).
+> Stand: Etappe 2 + UX-/Clean-UI-Update + Etappe 3 (34-Karten-Deck) + Finale/Siegerehrung + **Finales Release-Paket** (`?v=20261231n`).
 
 ## 1. Projektüberblick & Tech-Stack
 
@@ -115,7 +115,7 @@
 - Cache-Busting erfolgt manuell über `?v=...` in `index.html`, `app.js`, `features.js`, `finale.js` und `sw.js` (beim Ändern immer gemeinsam hochzählen).
 - Wird ein Handicap erst rückgängig gemacht, nachdem das betreffende Loch bereits ausgewertet wurde, rechnet die Scorecard/Breakdown sofort korrekt neu. Bei Admin-Scoreänderung oder -löschung werden Sieger, Loch-Boss und Kronen ausgewerteter Löcher gemeinsam neu abgeglichen.
 
-## 7. Code-Index (Stand `?v=20261231m`)
+## 7. Code-Index (Stand `?v=20261231n`)
 
 - **Dateiumfang:** `index.html` (309 Z.), `style.css` (5057 Z.), `data.js` (2132 Z.), `features.js` (1657 Z.), `finale.js` (531 Z.), `sw.js` (50 Z.), `app.js` (12275 Z.)
 - **`state` in `app.js` (Z. 137–215):** ergänzt um `showAllCardsPool`, `renderedHandOverflowKey`, `overflowPlayFlowActive`, `seenCardUids` (zusätzlich zu `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `room`, `tab`, `scoreTabView`, `mapMode`, `viewedHoleId`, `finaleOpenManual`, `dismissedFinaleAt`, `stechenDuelType`, `stechenDraftIds` usw.)

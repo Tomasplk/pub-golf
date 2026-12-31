@@ -22,7 +22,7 @@ import {
   buildPlayerShortCodes,
   escapeHtml,
   toArray
-} from "./data.js?v=20261231m";
+} from "./data.js?v=20261231n";
 
 function syncConfirmBodyModalLock() {
   const isOpen = (id) => {
