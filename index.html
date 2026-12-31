@@ -12,7 +12,7 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H" crossorigin="anonymous" />
-  <link rel="stylesheet" href="./style.css?v=20261231g" />
+  <link rel="stylesheet" href="./style.css?v=20261231h" />
 </head>
 <body>
   <!-- Visuelles Haptik-Fallback-Overlay (v. a. iOS Safari) -->
@@ -277,12 +277,15 @@
   <!-- Eigenes Synchron-Overlay für Runden-Ende, Stechen & Siegerehrung -->
   <div id="finale-modal-root" class="modal-root finale-root hidden" aria-hidden="true"></div>
 
+  <!-- Blockierendes Overlay bei 3+ Handkarten (sofort ausspielen oder abwerfen) -->
+  <div id="hand-overflow-root" class="modal-root hand-overflow-root hidden" aria-hidden="true"></div>
+
   <!-- Eigenes blockierendes Overlay für eingehende Karten-Angriffe & Konter (Etappe 3) -->
   <div id="card-challenge-root" class="modal-root card-challenge-root hidden" aria-hidden="true"></div>
 
   <!-- Leaflet (OpenStreetMap), Firebase Config & App-Einstieg -->
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin="anonymous"></script>
-  <script src="./config.js?v=20261231g"></script>
-  <script type="module" src="./app.js?v=20261231g"></script>
+  <script src="./config.js?v=20261231h"></script>
+  <script type="module" src="./app.js?v=20261231h"></script>
 </body>
 </html>

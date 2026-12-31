@@ -12,7 +12,7 @@ import {
   escapeHtml,
   cryptoRandInt,
   toArray
-} from "./data.js?v=20261231g";
+} from "./data.js?v=20261231h";
 
 export const STECHEN_DUEL_TYPES = [
   { id: "ex_duell", label: "🍺 Ex-Duell" },
@@ -465,7 +465,7 @@ export function buildFinaleOverlayHtml({
       </div>
       <div class="finale-stat-box">
         <strong>${data.stats.totalVerdicts}</strong>
-        <span>Urteile</span>
+        <span>${data.stats.totalVerdicts === 1 ? "Urteil" : "Urteile"}</span>
       </div>
     </div>
   `;

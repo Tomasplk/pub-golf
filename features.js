@@ -22,14 +22,14 @@ import {
   buildPlayerShortCodes,
   escapeHtml,
   toArray
-} from "./data.js?v=20261231g";
+} from "./data.js?v=20261231h";
 
 function syncConfirmBodyModalLock() {
   const isOpen = (id) => {
     const el = document.getElementById(id);
     return Boolean(el && !el.classList.contains("hidden"));
   };
-  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || isOpen("gathering-modal-root") || isOpen("finale-modal-root") || isOpen("card-challenge-root") || Boolean(document.getElementById("confirm-overlay"));
+  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || isOpen("gathering-modal-root") || isOpen("finale-modal-root") || isOpen("hand-overflow-root") || isOpen("card-challenge-root") || Boolean(document.getElementById("confirm-overlay"));
   document.body.classList.toggle("modal-open", anyOpen);
 }
 

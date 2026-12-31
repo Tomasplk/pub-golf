@@ -1,7 +1,7 @@
 # Pub Golf — Project Context
 
 > Zentrale Referenzdatei für Weiterentwicklung (GitHub Copilot / KI-Assistenten).
-> Stand: Etappe 2 + UX-/Clean-UI-Update + Etappe 3 (34-Karten-Deck) + **Abschluss-Release: Finale/Siegerehrung, Live-Stechen, PWA-SW & Audit-Hardening** (`?v=20261231g`).
+> Stand: Etappe 2 + UX-/Clean-UI-Update + Etappe 3 (34-Karten-Deck) + Finale/Siegerehrung + **Finales Ein-Screen-UX- & Optik-Paket (Code-Freeze)** (`?v=20261231h`).
 
 ## 1. Projektüberblick & Tech-Stack
 
@@ -15,7 +15,7 @@
 
 | Datei | Verantwortung |
 |---|---|
-| `index.html` | App-Shell, Auth-Screen, 4/5 Tabs, Header inkl. Petzen-/Fix-Button, `#finished-banner`, Modal-, Court-, Rule-Draft-, Gathering-, Finale- & Card-Challenge-Overlay-Container |
+| `index.html` | App-Shell, Auth-Screen, 4/5 Tabs, Header inkl. Petzen-/Fix-Button, `#finished-banner`, Modal-, Court-, Rule-Draft-, Gathering-, Finale-, Hand-Overflow- (`#hand-overflow-root`) & Card-Challenge-Overlay-Container |
 | `config.js` | `FIREBASE_SDK_VERSION` & `FIREBASE_CONFIG` (Projektdaten — nicht committen/offenlegen, falls privat) |
 | `data.js` | Konstanten, Settings-Defaults, 7 Getränke-Kategorien, 6 Grundregeln, 5 Fix-Strafen, 22 FIFO-Zusatzregeln, 12-Felder-Glücksrad, 34 Karten (`CARDS`), Crypto-RNG, Scoring-, Bucket-, Last-Hole-Handicap-, Genuine-Court- & Ranglisten-Berechnungen inkl. Stechen-Tie-Breakern |
 | `features.js` | UI-/Feature-Module: Modals (`confirmAction`, `confirmCriticalAction`), 3-Schritte-Leiste, Golf-Flaggen-SVG, Course-SVG, Leaflet-/Standort-/Ortssuche-Controller, FIFO-Auswahl, synchrones Glücksrad & Fix-Strafen-Modal |
@@ -90,8 +90,15 @@
    - **Abschluss-Release — Finale, Stechen, PWA & Audit-Hardening (`?v=20261231g`):**
      - Eigenes Finale-Modul `finale.js`: Admin-Auslöser „🏆 Turnier beenden & Siegerehrung“ (`meta.status = "finished"`, bereinigt offene Overlays), synchrones Dark-Gold-Podium (1/2/3+ Spieler) + Crypto-Konfetti + Rote Laterne (nur aktive Spieler) + 4 Haupt-Awards (*Loch-König*, *Engel des Abends*, *Stammgast vor Gericht*, *Karten-Terrorist* inkl. Gleichstands- & 0-Wert-Randfällen) + End-Stats + WhatsApp-Teilen/Kopieren.
      - Live-Stechen (`⚡ STECHEN!`) bei echtem 5-Kriterien-Gleichstand um Podium (Platz 1–3) oder Rote Laterne (Live-Warteanzeige für Nicht-Admins, Admin-Siegerwahl in `finale/tieBreakers`).
-     - Read-Only-Modus nach Turnier-Ende (`#finished-banner` zum erneuten Öffnen, `📣 Versammlung` bleibt nutzbar, doppelt bestätigtes „🔓 Turnier wieder öffnen“ im Admin-Tab inkl. Reset von `finale`).
-     - Audit-Fixes: Z-Index-Pyramide (`#modal-root` `150` < `#gathering-modal-root` `160` < `#rule-draft-root` `165` < `#court-modal-root` `185` < `#finale-modal-root` `190` < `#card-challenge-root` `195` < `#banner-root` `200` < `#confirm-overlay` `10000` < `#toast-root` `10100`), `courtCount` nur für echte Gerichts-/Fix-Urteile (`isGenuineCourtEntry`), `Mulligan` nur gegen kleines Verschütten (`+1`) / `Fehltritt-Retter` exklusiv gegen `+2`, Last-Hole-Handicap (`1 Karte + 1 Rad = +2` am letzten Loch), `Zeitbombe`-Off-by-One (`age: 1` nach Ziehen → 25/40/50 %), `cardBlockedByCard` getrennt von Glücksrad-Undo, `pendingBunkerCard`-Ablauf bei Lochwechsel, `Blinde Karte weg`-Admin-Undo mit Karten-Rückgabe, `Deine Karten (X/2) · Lexikon ⓘ` im `Loch`-Tab, kompakter `📜 Live-Verlauf öffnen`-Button im `Regeln`-Tab, `Caddy-Tausch`-Bestätigung, `Prost-Steuer` `Erledigt`-Button & minimaler Network-First PWA Service Worker (`sw.js`).
+     - Read-Only-Modus nach Turnier-Ende (`#finished-banner` zum erneuten Öffnen, `📣 Versammlung` bleibt nutzbar, doppelt bestätigtes „🔓 Turnier wieder öffnen“ im Admin-Tab inkl. Reset von `finale`, lückenlos abgesichert inkl. Pre-Check-in, Loch-Karte, Handkarten, Player-Sheet, Dresscode, Route & FIFO).
+     - Audit- & Stresstest-Hardening: Z-Index-Pyramide (`#modal-root` `150` < `#gathering-modal-root` `160` < `#rule-draft-root` `165` < `#court-modal-root` `185` < `#finale-modal-root` `190` < `#card-challenge-root` `195` < `#banner-root` `200` < `#confirm-overlay` `10000` < `#toast-root` `10100`), `courtCount` nur für echte Gerichts-/Fix-Urteile (`isGenuineCourtEntry`), `Mulligan` nur gegen kleines Verschütten (`+1`) / `Fehltritt-Retter` exklusiv gegen `+2`, Last-Hole-Handicap (`1 Karte + 1 Rad = +2` am letzten Loch), `Zeitbombe`-Off-by-One (`age: 1` nach Ziehen → 25/40/50 %), `cardBlockedByCard` getrennt von Glücksrad-Undo, `pendingBunkerCard`-Ablauf bei Lochwechsel, `Blinde Karte weg`-Admin-Undo mit Karten-Rückgabe, Spät-Einsteiger-Kronenschutz in `reconcileEvaluatedHole`, Cleanup offener `cardChallenges` beim Pausieren/Entfernen, Auto-Fokus bei neuem Extra-Loch, einladender Start-Hinweis vor Loch 1 (`.hole-start-welcome`), `Deine Karten (X/2) · Lexikon ⓘ` im `Loch`-Tab, kompakter `📜 Live-Verlauf öffnen`-Button im `Regeln`-Tab, `Caddy-Tausch`-Bestätigung, `Prost-Steuer` `Erledigt`-Button & minimaler Network-First PWA Service Worker (`sw.js` inkl. `no-cache`-Navigations-Revalidierung & sofortiger Registrierung bei `readyState === "complete"`).
+
+   - **Finales UX- & Optik-Feinschliff-Paket / Code-Freeze (`?v=20261231h`):**
+     - **Ein-Screen-`Loch`-Tab (ohne Scrollen auf `390×844`, `375×812` & `360×740`):** Ultra-kompakte 1-Zeilen-Schritte-Leiste (`Check-in → Trinken → Auswerten`), Live-Rangliste + kleiner `📣 Versammlung`-Button inline in einer 26px-Zeile (`0 px` Extra-Höhe), kompakte `.past-compact-box` für ausgewertete Löcher mit identischer Höhe wie aktive Löcher.
+     - **Blaues 2-Spalten-Regelboard & inline Tisch-Events:** `.hole-rules-panel.is-blue` (`grid-template-columns: 1fr 1fr`, farblich klar von den Spielkarten getrennt) inkl. kompakter `.hole-table-event-chip` für z. B. `Prost-Steuer` mit `✓ Erledigt`-Button.
+     - **UNO-/Poker-Hochformat-Spielkarten (2:3) & blockierendes 3-Karten-Pop-up:** Handkarten als leicht aufgefächerte Hochformat-Spielkarten (`.playing-card-poker`, Typ-Farben, Eck-Symbol, großes Center-Icon, Titel; 0 Karten = gestrichelter Karten-Slot). Bei 3+ Handkarten öffnet sich sofort das nicht wegklickbare `#hand-overflow-root` (`z-index: 192`, `syncHandOverflowOverlay()`) im Spielkarten-Design.
+     - **Karten-Lexikon überall direkt greifbar:** `Lexikon ⓘ` im `Loch`-Tab öffnet `openCardLexiconModal()` direkt als scrollbares Pop-up über dem `Loch`-Tab; zusätzlich eigene aufklappbare Karten-Lexikon-Sektion im `Regeln`-Tab (`showAllCardsPool`).
+     - **3 Feinschliff-Fixes:** `Escape` schließt `#modal-root` & `#finale-modal-root` (blockierende `#confirm-overlay`, `#card-challenge-root` & `#hand-overflow-root` bleiben geschützt); `overscroll-behavior: contain` auf `.finale-body` & `.modal-body`; 1-Zeilen-Hinweis im `ruleDraft`-Pop-up bei pausiertem/entferntem Loch-Boss.
 
 ## 5. Offen / Nächster Schritt
 
@@ -104,10 +111,11 @@
 - Cache-Busting erfolgt manuell über `?v=...` in `index.html`, `app.js`, `features.js`, `finale.js` und `sw.js` (beim Ändern immer gemeinsam hochzählen).
 - Wird ein Handicap erst rückgängig gemacht, nachdem das betreffende Loch bereits ausgewertet wurde, rechnet die Scorecard/Breakdown sofort korrekt neu. Bei Admin-Scoreänderung oder -löschung werden Sieger, Loch-Boss und Kronen ausgewerteter Löcher gemeinsam neu abgeglichen.
 
-## 7. Code-Index (Stand `?v=20261231g`)
+## 7. Code-Index (Stand `?v=20261231h`)
 
-- **Dateiumfang:** `index.html` (288 Z.), `style.css` (4239 Z.), `data.js` (2116 Z.), `features.js` (1642 Z.), `finale.js` (518 Z.), `sw.js` (40 Z.), `app.js` (11787 Z.)
-- **`state` in `app.js` (Z. 137–205):** `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `joinMode`, `rejoinCandidates`, `selectedRejoinPid`, `rejoinCodeChecked`, `backupLinkSession`, `room`, `tab` (`"hole"|"route"|"scorecard"|"cards"|"rules"|"admin"`), `scoreTabView` (`"ranking"|"hole"|"table"`), `scoreViewedHoleId`, `mapMode`, `pinMode`, `online`, `serverTimeOffset`, `expandedHoleId`, `viewedHoleId`, `lastOpenHoleId`, `unlockedPastHoleId`, `isLocatingMap`, `mapSearchQuery`, `mapSearchResults`, `lastEvaluatedSeen`, `initialSnapshotDone`, `courtOpenManual`, `dismissedCaseId`, `dismissedCourtKey`, `lastSeenCaseId`, `lastSeenSpinId`, `lastSeenRespinKey`, `renderedCourtKey`, `showAllFifoPool`, `adminPlayersExpanded`, `finaleOpenManual`, `dismissedFinaleAt`, `renderedFinaleKey`, `stechenDuelType`, `stechenDraftTieKey`, `stechenDraftIds`, `dismissedRuleDraftId`, `ruleDraftOpenManual`, `lastSeenRuleDraftId`, `selectedRuleDraftOptionId`, `ruleDraftInput`, `renderedRuleDraftKey`, `dismissedGatheringId`, `lastSeenGatheringId`, `renderedGatheringKey`, `lastGatheringCallAt`
+- **Dateiumfang:** `index.html` (291 Z.), `style.css` (4821 Z.), `data.js` (2116 Z.), `features.js` (1642 Z.), `finale.js` (518 Z.), `sw.js` (41 Z.), `app.js` (12085 Z.)
+- **`state` in `app.js` (Z. 137–210):** ergänzt um `showAllCardsPool`, `renderedHandOverflowKey`, `overflowPlayFlowActive` (zusätzlich zu `roomCode`, `playerId`, `actingPlayerId`, `isPinHost`, `isHost`, `room`, `tab`, `scoreTabView`, `mapMode`, `viewedHoleId`, `finaleOpenManual`, `dismissedFinaleAt`, `stechenDuelType`, `stechenDraftIds` usw.)
+- **Z-Index-Pyramide:** `#modal-root` (`150`) < `#gathering-modal-root` (`160`) < `#rule-draft-root` (`165`) < `#court-modal-root` (`185`) < `#finale-modal-root` (`190`) < `#hand-overflow-root` (`192`) < `#card-challenge-root` (`195`) < `#banner-root` (`200`) < `#confirm-overlay` (`10000`) < `#toast-root` (`10100`)
 - **`data.js` (Kernfunktionen):**
   - Konstanten & Regeln: `DEFAULT_SETTINGS`, `DRINK_CATEGORIES`, `BASIC_RULES`, `FIFO_RULES`, `WHEEL_SLICES`, `DIRECT_PENALTIES`, `CARDS` (34 Karten)
   - Scoring & Buckets: `calcHoleDrinkScore`, `computeShiftedBuckets` (Z. 785), `isNextHoleLastHole` (Z. 838), `updateWheelHandicapBuckets` (Z. 843), `isGenuineCourtEntry` (Z. 1072), `buildStandingTieKey` (Z. 1079), `computePlayerScoreBreakdown` (Z. 1083), `computeStandings` (Z. 1289)
