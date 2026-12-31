@@ -31,7 +31,7 @@ export const DRINK_CATEGORIES = {
     label: "Mini",
     examples: "0,2 l (Wein, Sekt, klein)",
     par: 2,
-    deckel: 2,
+    deckel: 3,
     parEditable: false,
     deckelEditable: false,
     isShot: false
@@ -41,7 +41,7 @@ export const DRINK_CATEGORIES = {
     label: "Normal",
     examples: "0,33 l (Bier, Radler, Spritzer)",
     par: 3,
-    deckel: 3,
+    deckel: 4,
     parEditable: false,
     deckelEditable: false,
     isShot: false
@@ -50,7 +50,7 @@ export const DRINK_CATEGORIES = {
     key: "gross",
     label: "Groß",
     examples: "0,5 l (Bier, Weizen, Longdrink)",
-    par: 4,
+    par: 5,
     deckel: 4,
     parEditable: false,
     deckelEditable: false,
@@ -60,7 +60,7 @@ export const DRINK_CATEGORIES = {
     key: "cocktail",
     label: "Cocktail",
     examples: "Starker Cocktail (z. B. Long Island)",
-    par: 4,
+    par: 5,
     deckel: 4,
     parEditable: true,
     deckelEditable: false,
@@ -70,7 +70,7 @@ export const DRINK_CATEGORIES = {
     key: "mass",
     label: "Maß",
     examples: "1 l Maß / großer Pitcher p. P.",
-    par: 6,
+    par: 8,
     deckel: 5,
     parEditable: false,
     deckelEditable: false,
@@ -99,7 +99,7 @@ export const BASIC_RULES = [
   {
     nr: 2,
     title: "Deckel & Aufgeben (Skip)",
-    text: "Maximaler Trink-Score ist der Deckel. Aufgeben (Skip) ersetzt den Loch-Score fix durch Deckel + 3. Bei mündlicher Entscheidung darf der Admin einen separaten Kulanz-Skip (Deckel) vergeben. Zu spät am Loch (Admin-Menü): fix +1."
+    text: "Bis zum Max (Par + Deckel) zählt max. der Deckel; über dem Max gibt es wie beim Minigolf Deckel + 1. Aufgeben (Skip) ersetzt den Loch-Score fix durch Deckel + 3. Bei mündlicher Entscheidung darf der Admin einen separaten Kulanz-Skip (Deckel) vergeben. Zu spät am Loch (Admin-Menü): fix +1."
   },
   {
     nr: 3,
@@ -187,10 +187,10 @@ export const DRINK_PRESETS = [
 ];
 
 export const TEST_HOLES = [
-  { name: "Clubhaus Bar", drinkCategory: "normal", par: 3, deckel: 3 },
-  { name: "Grüner Platz", drinkCategory: "gross", par: 4, deckel: 4 },
+  { name: "Clubhaus Bar", drinkCategory: "normal", par: 3, deckel: 4 },
+  { name: "Grüner Platz", drinkCategory: "gross", par: 5, deckel: 4 },
   { name: "Bunker Lounge", drinkCategory: "shot", par: 1, deckel: 2 },
-  { name: "Finales Green", drinkCategory: "mini", par: 2, deckel: 2 }
+  { name: "Finales Green", drinkCategory: "mini", par: 2, deckel: 3 }
 ];
 
 /* =========================================================
@@ -655,6 +655,10 @@ export function calcHoleDrinkScore({ actualSips, preloadApplied = 0, par, deckel
   if (cleanSips === 0 && !shot) {
     return Math.min(baseDeckel, cleanPreload);
   }
+  const maxCountedSips = calcMaxCountedSips(basePar, baseDeckel);
+  if (cleanSips > maxCountedSips) {
+    return baseDeckel + 1;
+  }
   const effectivePar = hasGegenwind && !shot && basePar > 1 ? basePar - 1 : basePar;
   const effectiveSips = cleanSips + cleanPreload;
   const floor = shot ? 0 : -3;
@@ -1115,7 +1119,7 @@ export function computePlayerScoreBreakdown(room, playerId) {
         const hcpSuffix = discardedHandicaps > 0
           ? ` · +${discardedHandicaps} Hcp verfallen`
           : preloadApplied > 0 ? ` · inkl. +${preloadApplied} ⛳ Hcp` : "";
-        detail = `${entry.actualSips != null ? `${entry.actualSips} Schluck → ` : ""}${formatScore(points)}${hcpSuffix}`;
+        detail = `${entry.actualSips != null ? `${entry.actualSips} ${Number(entry.actualSips) === 1 ? "Schluck" : "Schlücke"} → ` : ""}${formatScore(points)}${hcpSuffix}`;
       }
     } else if (entry.skipped) {
       preloadApplied = 0;
@@ -1123,14 +1127,14 @@ export function computePlayerScoreBreakdown(room, playerId) {
       detail = `Skip (${formatScore(points)})`;
     } else if (entry.points != null) {
       points = Number(entry.points) || 0;
-      const sips = entry.sips != null ? `${entry.sips} Schluck → ` : "";
+      const sips = entry.sips != null ? `${entry.sips} ${Number(entry.sips) === 1 ? "Schluck" : "Schlücke"} → ` : "";
       detail = `${sips}${formatScore(points)}`;
     } else if (entry.score != null) {
       points = Number(entry.score) || 0;
       detail = formatScore(points);
     } else if (entry.sips != null) {
       points = Number(entry.sips) - par;
-      detail = `${entry.sips} Schluck (Par ${par})`;
+      detail = `${entry.sips} ${Number(entry.sips) === 1 ? "Schluck" : "Schlücke"} (Par ${par})`;
     }
 
     holePoints += points;

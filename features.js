@@ -22,14 +22,14 @@ import {
   buildPlayerShortCodes,
   escapeHtml,
   toArray
-} from "./data.js?v=20261223p";
+} from "./data.js?v=20261231b";
 
 function syncConfirmBodyModalLock() {
   const isOpen = (id) => {
     const el = document.getElementById(id);
     return Boolean(el && !el.classList.contains("hidden"));
   };
-  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || Boolean(document.getElementById("confirm-overlay"));
+  const anyOpen = isOpen("modal-root") || isOpen("court-modal-root") || isOpen("rule-draft-root") || isOpen("gathering-modal-root") || Boolean(document.getElementById("confirm-overlay"));
   document.body.classList.toggle("modal-open", anyOpen);
 }
 
@@ -92,6 +92,31 @@ export function confirmAction({
     syncConfirmBodyModalLock();
     const focusTarget = overlay.querySelector(danger ? '[data-confirm="no"]' : '[data-confirm="yes"]');
     if (focusTarget) focusTarget.focus();
+  });
+}
+
+export async function confirmCriticalAction({
+  title = "Kritische Aktion",
+  message = "Möchtest du diese Aktion wirklich ausführen?",
+  secondTitle = "Wirklich sicher?",
+  secondMessage = "Bitte bestätige ein zweites Mal, um diese Aktion endgültig auszuführen.",
+  confirmText = "Endgültig ausführen",
+  cancelText = "Abbrechen"
+} = {}) {
+  const step1 = await confirmAction({
+    title,
+    message,
+    confirmText: "Weiter…",
+    cancelText,
+    danger: true
+  });
+  if (!step1) return false;
+  return confirmAction({
+    title: secondTitle,
+    message: secondMessage,
+    confirmText,
+    cancelText,
+    danger: true
   });
 }
 
@@ -287,7 +312,9 @@ export function openReportViolationModal({
     bodyHtml: `
       <div class="text-xs dim" style="margin-bottom:10px;">
         Hier stehen nur Verstöße für ${directOnly ? "die Direkt-Entscheidung des Hosts" : "das Glücksrad"} (Limit: <strong>max. ${MAX_VIOLATIONS_PER_RULE_PER_HOLE}× pro Spieler, Regel &amp; Loch</strong>).
-        Bei aktiver Gelber Karte gibt es statt ${directOnly ? "Gericht" : "Rad"} direkt +2 Punkte.
+        ${directOnly
+          ? "Im Direkt-Modus werden keine neuen Gelben Karten gezogen."
+          : "1. Gelbe Karte = Verwarnung (0 Pkt). Erst eine 2. Gelbe Karte auf dem Glücksrad gibt +2 Pkt und setzt die Verwarnung zurück."}
         Fix-Strafen liegen im separaten Admin-Menü.
       </div>
       <label class="field-label" for="report-player">Wen hat's erwischt?</label>
@@ -348,14 +375,14 @@ export function openReportViolationModal({
         limitBox.textContent = "Bitte gib eine kurze Beschreibung für den sonstigen Verstoß ein.";
       } else if (sel.yellowActive) {
         limitBox.classList.add("is-yellow");
-        limitBox.innerHTML = `<strong>🟡 Gelbe Karte aktiv</strong> → direkt +2 Punkte statt ${directOnly ? "Direkt-Entscheidung" : "Rad"} · ${escapeHtml(dynHoleLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
+        limitBox.innerHTML = `🟡 1. Gelbe Karte aktiv · Dreht normal weiter (2. Gelbe = +2 Pkt) · ${escapeHtml(dynHoleLabel)} (${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE})`;
       } else {
         limitBox.textContent = `${dynHoleLabel} · Verstöße für diese Regel: ${sel.count}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE}`;
       }
     }
     if (submitBtn) {
       submitBtn.disabled = !sel.target || !sel.picked || sel.limitReached || sel.missingNote;
-      submitBtn.textContent = sel.yellowActive ? "+2 einloggen" : directOnly ? "Meldung senden" : "Alarm auslösen";
+      submitBtn.textContent = directOnly ? "Meldung senden" : "Alarm auslösen";
     }
   };
 
@@ -370,13 +397,11 @@ export function openReportViolationModal({
 
     const label = sel.picked.requiresNote ? (sel.note || "Sonstiger Verstoß") : sel.picked.label;
     const confirmed = await confirmAction({
-      title: sel.yellowActive ? "Gelbe Karte aktiv" : directOnly ? "Verstoß melden?" : "Gerichts-Alarm starten?",
-      message: sel.yellowActive
-        ? `${sel.target.name} hat eine Gelbe Karte — statt ${directOnly ? "Direkt-Entscheidung" : "Glücksrad"} gibt es sofort +2 Punkte für „${label}“. Einloggen?`
-        : directOnly
-          ? `„${label}“ gegen ${sel.target.name} an den Host zur Entscheidung melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch)?`
-          : `Willst du „${label}“ gegen ${sel.target.name} melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch) und das Glücksrad auslösen?`,
-      confirmText: sel.yellowActive ? "+2 einloggen" : directOnly ? "Meldung senden" : "Alarm auslösen",
+      title: directOnly ? "Verstoß melden?" : "Gerichts-Alarm starten?",
+      message: directOnly
+        ? `„${label}“ gegen ${sel.target.name} an den Host zur Entscheidung melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch)?`
+        : `Willst du „${label}“ gegen ${sel.target.name} melden (${sel.count + 1}/${MAX_VIOLATIONS_PER_RULE_PER_HOLE} an diesem Loch) und das Glücksrad auslösen?`,
+      confirmText: directOnly ? "Meldung senden" : "Alarm auslösen",
       cancelText: "Abbrechen",
       danger: true
     });
@@ -399,26 +424,14 @@ export function openReportViolationModal({
       return;
     }
     const saved = await runSafeAction(submitBtn, async () => {
-      return latestSel.yellowActive
-        ? await bookCourtHistoryEntry({
-            playerId: latestSel.target.id,
-            playerName: latestSel.target.name,
-            reason: `${latestLabel} (Gelbe Karte)`,
-            kind: "yellow_card_hit",
-            points: 2,
-            handicap: 0,
-            clearsYellowCard: true,
-            ruleKey: latestSel.effectiveRuleKey,
-            holeId: latestSel.holeId
-          })
-        : await triggerWheelCourtCase({
-            targetId: latestSel.target.id,
-            targetName: latestSel.target.name,
-            reason: latestLabel,
-            kind: "wheel",
-            ruleKey: latestSel.effectiveRuleKey,
-            holeId: latestSel.holeId
-          });
+      return await triggerWheelCourtCase({
+        targetId: latestSel.target.id,
+        targetName: latestSel.target.name,
+        reason: latestLabel,
+        kind: "wheel",
+        ruleKey: latestSel.effectiveRuleKey,
+        holeId: latestSel.holeId
+      });
     }, "Verstoß konnte nicht gespeichert werden. Bitte erneut versuchen.",
     (error) => showToast?.(error?.message || "Verstoß konnte nicht gespeichert werden.", "error"));
     if (saved) closeModal();
@@ -521,13 +534,11 @@ export function openFixedPenaltyModal({
 }
 
 /* =========================================================
-   5-SCHRITTE-FLOW LEISTE
+   3-SCHRITTE-FLOW LEISTE (Check-in -> Trinken -> Auswerten)
 ========================================================= */
-export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, locked, evaluated }) {
+export function renderStepBar({ checkedIn, locked, evaluated }) {
   const steps = [
     { key: "checkin", label: "Check-in", done: checkedIn },
-    { key: "rule", label: fifoEnabled ? "Regel" : "Regel (aus)", done: !fifoEnabled || ruleDone },
-    { key: "cards", label: cardsEnabled ? "Karten*" : "Karten (aus)", done: !cardsEnabled },
     { key: "drink", label: "Trinken", done: locked },
     { key: "eval", label: "Auswerten", done: evaluated }
   ];
@@ -536,12 +547,9 @@ export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, 
   let activeAssigned = false;
   const html = steps
     .map((s) => {
-      const isStage3Cards = s.key === "cards" && cardsEnabled;
       let cls = "step-node";
       if (s.done) {
         cls += " is-done";
-      } else if (isStage3Cards) {
-        cls += " is-stage3";
       } else if (!activeAssigned && !evaluated) {
         cls += " is-active";
         activeAssigned = true;
@@ -550,9 +558,7 @@ export function renderStepBar({ checkedIn, ruleDone, fifoEnabled, cardsEnabled, 
       }
       const dot = s.done ? "✓" : "";
       const inner = `<span class="step-dot" aria-hidden="true">${dot}</span><span class="step-label">${escapeHtml(s.label)}</span>`;
-      return isStage3Cards
-        ? `<button type="button" class="${cls} step-node-btn" data-action="cards-stage3-hint" title="Wird in Etappe 3 ergänzt">${inner}</button>`
-        : `<div class="${cls}">${inner}</div>`;
+      return `<div class="${cls}">${inner}</div>`;
     })
     .join("");
 
@@ -814,19 +820,23 @@ export function buildCourseSvg(holes, viewedHoleId, myPid, room = null, opts = {
   const width = 600;
   const padX = 62;
   const count = holes.length;
-  const rowHeight = count > 6 ? 94 : 100;
+  const rowHeight = count > 6 ? 98 : 104;
   const rows = Math.ceil(count / 4);
-  const height = Math.max(124, rows * rowHeight + 20);
+  const height = Math.max(148, rows * rowHeight + 40);
+  const usableW = width - padX * 2;
+  const stepX = usableW / 3;
 
   const points = holes.map((h, i) => {
     const row = Math.floor(i / 4);
     const colRaw = i % 4;
-    const usableW = width - padX * 2;
-    const stepX = usableW / 3;
-    const col = row % 2 === 0 ? colRaw : 3 - colRaw;
-    const x = count === 1 ? width / 2 : padX + col * stepX;
+    const rowStart = row * 4;
+    const colsInRow = Math.min(4, count - rowStart);
+    const rowWidth = (colsInRow - 1) * stepX;
+    const rowStartX = (width - rowWidth) / 2;
+    const col = row % 2 === 0 ? colRaw : (colsInRow - 1) - colRaw;
+    const x = colsInRow === 1 ? width / 2 : rowStartX + col * stepX;
     const wave = row % 2 === 0 ? (colRaw % 2 === 0 ? -9 : 11) : (colRaw % 2 === 0 ? 11 : -9);
-    const y = 52 + row * rowHeight + wave;
+    const y = 74 + row * rowHeight + wave;
     return { x, y, hole: h };
   });
 
@@ -862,15 +872,15 @@ export function buildCourseSvg(holes, viewedHoleId, myPid, room = null, opts = {
         isViewed
       });
       const atHole = pos.holeClusters.get(hole.id)?.players || [];
-      const avatars = renderSvgAvatarCluster(x, y - 36, atHole, myPid, { align: "center" });
+      const avatars = renderSvgAvatarCluster(x, y - 50, atHole, myPid, { align: "center" });
 
       return `
         <g class="course-node${isViewed ? " is-viewed" : ""}${isLockedForUser ? " is-locked-future" : ""}" ${isLockedForUser ? `aria-disabled="true"` : `data-action="select-map-hole" data-hole-id="${escapeHtml(String(hole.id))}"`}>
-          <g transform="translate(${x - 23} ${y - 27})">${flag}</g>
-          ${hasPin ? `<circle cx="${x + 14}" cy="${y - 14}" r="4.5" fill="#48a9ff" stroke="#08110c" stroke-width="1.5" />` : ""}
+          <g transform="translate(${x - 16} ${y - 46})">${flag}</g>
+          ${hasPin ? `<circle cx="${x + 22}" cy="${y - 37}" r="4.5" fill="#48a9ff" stroke="#08110c" stroke-width="1.5" />` : ""}
           ${avatars}
-          <text x="${x}" y="${y + 34}" text-anchor="middle" fill="#dce7e1" font-size="11" font-weight="600">${escapeHtml(shortName)}</text>
-          <text x="${x}" y="${y + 47}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(categoryLabel)} · P${escapeHtml(String(hole.par))}</text>
+          <text x="${x}" y="${y + 18}" text-anchor="middle" fill="#dce7e1" font-size="11" font-weight="600">${escapeHtml(shortName)}</text>
+          <text x="${x}" y="${y + 31}" text-anchor="middle" fill="#7c9186" font-size="10">${escapeHtml(categoryLabel)} · P${escapeHtml(String(hole.par))}</text>
         </g>
       `;
     })

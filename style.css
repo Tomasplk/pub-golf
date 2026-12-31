@@ -370,7 +370,11 @@ h1, h2, h3, h4, p { margin: 0; }
 .btn-petz span { pointer-events: none; }
 
 .host-switch-banner {
-  background: linear-gradient(90deg, rgba(212, 175, 55, 0.18), rgba(212, 175, 55, 0.08));
+  position: sticky;
+  top: calc(var(--header-height) + env(safe-area-inset-top));
+  z-index: 57;
+  background: linear-gradient(90deg, rgba(40, 32, 13, 0.96), rgba(24, 21, 12, 0.96));
+  backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border-gold);
   padding: 8px 14px;
   display: flex;
@@ -406,6 +410,9 @@ h1, h2, h3, h4, p { margin: 0; }
   border-top: 1px solid var(--border);
   display: grid;
   grid-template-columns: repeat(4, 1fr);
+}
+.bottom-nav.has-5-tabs {
+  grid-template-columns: repeat(5, 1fr);
 }
 
 .nav-item {
@@ -795,8 +802,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .course-svg {
   display: block;
   width: 100%;
-  height: auto;
-  min-height: 128px;
+  height: clamp(195px, 30vh, 250px);
 }
 
 .course-node { cursor: pointer; }
@@ -895,19 +901,13 @@ h1, h2, h3, h4, p { margin: 0; }
 
 .leaflet-map-box {
   width: 100%;
-  height: 220px;
+  height: clamp(195px, 30vh, 250px);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
   overflow: hidden;
   background: #0d1612;
   position: relative;
   z-index: 1;
-}
-
-@media (min-width: 720px) {
-  .leaflet-map-box {
-    height: 290px;
-  }
 }
 
 .leaflet-map-box.is-pinning {
@@ -1604,17 +1604,17 @@ h1, h2, h3, h4, p { margin: 0; }
 /* =========================================================
    AVATAR CIRCLES (KOMPAKT IM LOCH-KOPF)
    ========================================================= */
-.avatar-row { display: flex; flex-wrap: wrap; gap: 7px; padding-top: 2px; }
+.avatar-row { display: flex; flex-wrap: wrap; gap: 5px; padding-top: 2px; }
 .avatar-circle {
   position: relative;
-  width: 31px;
-  height: 31px;
+  width: 27px;
+  height: 27px;
   border-radius: 50%;
   display: grid;
   place-items: center;
   padding: 0;
   font: inherit;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.02em;
   background: rgba(216, 180, 78, 0.2);
@@ -1798,20 +1798,16 @@ h1, h2, h3, h4, p { margin: 0; }
   font-weight: 600;
 }
 
-/* ===== Mini Live-Feed oben über der Karte (WhatsApp-Style) ===== */
+/* ===== Dezente 1-Zeilen-Live-Feed-Leiste im Karte-Tab (nicht sticky) ===== */
 .mini-feed-card {
-  position: sticky;
-  top: calc(var(--header-height) + env(safe-area-inset-top));
-  z-index: 25;
-  flex-shrink: 0;
+  position: static;
   width: 100%;
   text-align: left;
   padding: 7px 10px;
   margin-bottom: 0;
   cursor: pointer;
-  border-left: 2px solid var(--border-gold, rgba(216, 180, 78, 0.45));
-  background: rgba(16, 28, 22, 0.94);
-  backdrop-filter: blur(10px);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.025);
   transition: border-color 140ms ease, background 140ms ease;
 }
 
@@ -2921,6 +2917,13 @@ button.rule-draft-option.is-selected {
     flex-direction: column;
     align-items: stretch;
   }
+  .map-header-controls {
+    gap: 5px;
+  }
+  .map-mode-toggle .seg-btn {
+    padding: 5px 8px;
+    font-size: 11.5px;
+  }
 }
 
 /* ===== Persönliche Zusammenfassung bei abgeschlossenen Löchern (v20261223m) ===== */
@@ -3003,16 +3006,6 @@ body.modal-open {
   overflow: hidden;
 }
 
-@media (max-width: 380px) {
-  .map-header-controls {
-    gap: 5px;
-  }
-  .map-mode-toggle .seg-btn {
-    padding: 5px 8px;
-    font-size: 11.5px;
-  }
-}
-
 .map-collapse-btn {
   width: 34px;
   height: 34px;
@@ -3065,4 +3058,267 @@ body.modal-open {
 .player-sheet-actions .btn {
   flex: 1 1 140px;
   min-height: 38px;
+}
+
+
+/* =========================================================
+   UX / CLEAN-UI UPDATE TEIL 1 (?v=20261231a)
+   ========================================================= */
+.segmented.cols-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.hole-rules-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+}
+
+.hole-precheckin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hole-precheckin-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hole-precheckin-cta {
+  padding: 13px 16px;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.hole-hand-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.hole-hand-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hand-card-chip {
+  flex: 1 1 120px;
+  max-width: 220px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-gold);
+  background: linear-gradient(155deg, rgba(216, 180, 78, 0.14), rgba(16, 28, 22, 0.92));
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 120ms ease, border-color 140ms ease;
+}
+
+.hand-card-chip:active {
+  transform: translateY(1px);
+  border-color: var(--gold-bright);
+}
+
+.hand-card-chip-icon {
+  font-size: 15px;
+  flex-shrink: 0;
+}
+
+.hand-card-chip-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hand-cards-empty-btn {
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.modal-sheet.is-playing-card-sheet {
+  border-top: 2px solid var(--border-gold);
+}
+
+.playing-card-face {
+  border-radius: 16px;
+  border: 1.5px solid var(--border-gold);
+  background:
+    radial-gradient(circle at 18% 12%, rgba(216, 180, 78, 0.18), transparent 52%),
+    linear-gradient(165deg, #13251c, #0c1712);
+  padding: 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.playing-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.playing-card-title {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--gold-bright);
+}
+
+.playing-card-desc {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.score-hole-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+}
+
+.score-hole-pager-info {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+}
+
+.score-hole-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border);
+}
+
+.score-hole-row.is-me {
+  border-color: var(--border-gold);
+  background: rgba(216, 180, 78, 0.07);
+}
+
+.score-hole-row-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.score-hole-row-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.route-lock-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+
+/* =========================================================
+   UX / CLEAN-UI UPDATE TEIL 2 (?v=20261231b)
+   ========================================================= */
+.gathering-root {
+  z-index: 94;
+}
+
+.gathering-hero {
+  border-radius: 14px;
+  border: 1.5px solid var(--border-gold);
+  background: linear-gradient(160deg, rgba(216, 180, 78, 0.14), rgba(16, 28, 22, 0.96));
+  padding: 16px 14px;
+  text-align: center;
+}
+
+.gathering-hero-title {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--gold-bright);
+  margin-top: 6px;
+}
+
+.gathering-hero-msg {
+  margin-top: 8px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.gathering-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.admin-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.admin-quick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  padding: 10px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+
+.admin-quick-btn small {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+
+.admin-quick-btn.is-gold {
+  border-color: var(--border-gold);
+  background: rgba(216, 180, 78, 0.09);
+  color: var(--gold-bright);
+}
+
+.admin-quick-btn.is-danger {
+  border-color: rgba(224, 90, 90, 0.45);
+  background: rgba(224, 90, 90, 0.1);
+  color: #f7a4a4;
 }
